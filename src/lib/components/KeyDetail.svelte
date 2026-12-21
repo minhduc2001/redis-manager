@@ -1,15 +1,18 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import {
     keyDetail,
     isLoadingDetail,
     selectedKey,
     updateKeyValue,
     updateHashField,
+    renameHashField,
     removeHashField,
     updateKeyTtl,
     renameRedisKey,
     addListItem,
-    deleteListItem,
+    setListItem,
+    deleteListIndex,
     addSetMember,
     deleteSetMember,
     addZSetMember,
@@ -17,1230 +20,901 @@
     deleteSelectedKeys,
     loadKeyDetail,
   } from '$lib/stores/redis';
+  import { notifySuccess } from '$lib/stores/toast';
   import type { HashField, ZSetMember } from '$lib/types';
   import Icons from './Icons.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
-  // Result search state
-  let resultSearchQuery = '';
-  let resultSearchInputEl: HTMLInputElement | null = null;
+  const MAX_HIGHLIGHT = 300_000;
+  const PAGE = 200;
 
-  function escapeHtml(str: string): string {
-    return (str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  // ─── helpers ──────────────────────────────────────────
+  const esc = (s: string) =>
+    (s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  function highlightText(text: string, q: string): string {
+    const t = esc(text);
+    if (!q) return t;
+    return t.replace(new RegExp(`(${reEsc(esc(q))})`, 'gi'), '<mark>$1</mark>');
   }
-
-  function highlightText(text: string, query: string): string {
-    if (!query || !text) return escapeHtml(text || '');
-    const escapedText = escapeHtml(text);
-    const trimmed = query.trim();
-    if (!trimmed) return escapedText;
-    const escapedQuery = escapeHtml(trimmed);
-    const regex = new RegExp(`(${escapedQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
-    return escapedText.replace(regex, '<mark class="search-match">$1</mark>');
+  function highlightHtml(html: string, q: string): string {
+    if (!q) return html;
+    return html.replace(new RegExp(`(?![^<]*>)(${reEsc(esc(q))})`, 'gi'), '<mark>$1</mark>');
   }
-
-  function highlightInsideHtml(html: string, query: string): string {
-    if (!query || !html) return html || '';
-    const trimmed = query.trim();
-    if (!trimmed) return html;
-    const escapedQuery = escapeHtml(trimmed);
-    const regex = new RegExp(`(?![^<]*>)(${escapedQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
-    return html.replace(regex, '<mark class="search-match">$1</mark>');
+  function countMatches(text: string, q: string): number {
+    if (!q || !text) return 0;
+    return text.match(new RegExp(reEsc(q), 'gi'))?.length ?? 0;
   }
-
-  function countMatches(text: string, query: string): number {
-    if (!query || !text) return 0;
-    const trimmed = query.trim();
-    if (!trimmed) return 0;
-    const regex = new RegExp(trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-    const matches = text.match(regex);
-    return matches ? matches.length : 0;
-  }
-
-  function getSearchPlaceholder(type: string): string {
-    switch (type) {
-      case 'Hash':
-        return 'Filter fields & values (Ctrl+F)...';
-      case 'List':
-        return 'Filter list items (Ctrl+F)...';
-      case 'Set':
-        return 'Filter set members (Ctrl+F)...';
-      case 'ZSet':
-        return 'Filter members & scores (Ctrl+F)...';
-      case 'String':
-        return 'Search in text / JSON (Ctrl+F)...';
-      default:
-        return 'Filter in result (Ctrl+F)...';
-    }
-  }
-
-  function handleSearchKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      resultSearchQuery = '';
-      resultSearchInputEl?.blur();
-    }
-  }
-
-  function handleWindowKeydown(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-      if (resultSearchInputEl) {
-        e.preventDefault();
-        resultSearchInputEl.focus();
-        resultSearchInputEl.select();
-      }
-    }
-  }
-
-  const DETAIL_PAGE_SIZE = 150;
-  const MAX_HIGHLIGHT_LENGTH = 300_000;
-  let visibleLimit = 100;
-  let lastResultQuery = '';
-
-  // Reset search and pagination when key changes
-  $: if ($selectedKey) {
-    resultSearchQuery = '';
-    visibleLimit = 100;
-  }
-
-  $: if (resultSearchQuery !== lastResultQuery) {
-    lastResultQuery = resultSearchQuery;
-    visibleLimit = 100;
-  }
-
-  function showMoreDetailRows() {
-    visibleLimit += DETAIL_PAGE_SIZE;
-  }
-
-  // Filtered collections
-  $: filteredHashData = ($keyDetail?.value.type === 'Hash' && Array.isArray($keyDetail.value.data))
-    ? (resultSearchQuery.trim()
-        ? ($keyDetail.value.data as HashField[]).filter((item) =>
-            item.field.toLowerCase().includes(resultSearchQuery.trim().toLowerCase()) ||
-            item.value.toLowerCase().includes(resultSearchQuery.trim().toLowerCase())
-          )
-        : ($keyDetail.value.data as HashField[]))
-    : [];
-
-  $: filteredListData = ($keyDetail?.value.type === 'List' && Array.isArray($keyDetail.value.data))
-    ? ($keyDetail.value.data as string[])
-        .map((item, originalIndex) => ({ item, originalIndex }))
-        .filter(({ item }) =>
-          resultSearchQuery.trim()
-            ? item.toLowerCase().includes(resultSearchQuery.trim().toLowerCase())
-            : true
-        )
-    : [];
-
-  $: filteredSetData = ($keyDetail?.value.type === 'Set' && Array.isArray($keyDetail.value.data))
-    ? ($keyDetail.value.data as string[])
-        .map((item, originalIndex) => ({ item, originalIndex }))
-        .filter(({ item }) =>
-          resultSearchQuery.trim()
-            ? item.toLowerCase().includes(resultSearchQuery.trim().toLowerCase())
-            : true
-        )
-    : [];
-
-  $: filteredZSetData = ($keyDetail?.value.type === 'ZSet' && Array.isArray($keyDetail.value.data))
-    ? (resultSearchQuery.trim()
-        ? ($keyDetail.value.data as ZSetMember[]).filter((item) =>
-            item.member.toLowerCase().includes(resultSearchQuery.trim().toLowerCase()) ||
-            String(item.score).toLowerCase().includes(resultSearchQuery.trim().toLowerCase())
-          )
-        : ($keyDetail.value.data as ZSetMember[]))
-    : [];
-
-  $: stringMatchCount = ($keyDetail?.value.type === 'String' && resultSearchQuery.trim())
-    ? countMatches($keyDetail.value.data, resultSearchQuery)
-    : 0;
-
-  let editing = false;
-  let editValue = '';
-  let editTtl = '';
-  let renamingKey = false;
-  let newKeyName = '';
-  let newHashField = '';
-  let newHashValue = '';
-  let newListItem = '';
-  let newSetMember = '';
-  let newZSetScore = '0';
-  let newZSetMember = '';
-  let editingHashField: string | null = null;
-  let editingHashValue = '';
-  let showDeleteConfirm = false;
-  let jsonFormatted = true;
-
-  function tryFormatJson(str: string): { isJson: boolean; formatted: string; highlighted: string } {
-    if (!str || str.length > MAX_HIGHLIGHT_LENGTH) {
-      return { isJson: false, formatted: str || '', highlighted: escapeHtml(str || '') };
-    }
-    try {
-      const parsed = JSON.parse(str);
-      const formatted = JSON.stringify(parsed, null, 2);
-      if (formatted.length > MAX_HIGHLIGHT_LENGTH) {
-        return { isJson: true, formatted, highlighted: escapeHtml(formatted) };
-      }
-      return { isJson: true, formatted, highlighted: highlightJson(formatted) };
-    } catch {
-      return { isJson: false, formatted: str, highlighted: str };
-    }
-  }
-
   function highlightJson(json: string): string {
     return json.replace(
-      /("(?:[^"\\]|\\.)*")(\s*:)?|(\b(?:true|false)\b)|(\bnull\b)|(-?\d+\.?\d*(?:[eE][+-]?\d+)?)|([{}\[\]])|([,:])/g,
-      (match, str, colon, bool, nil, num, bracket, punct) => {
-        if (str) {
-          const escaped = str.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-          if (colon) return `<span class="json-key">${escaped}</span>${colon}`;
-          return `<span class="json-str">${escaped}</span>`;
-        }
-        if (bool) return `<span class="json-bool">${bool}</span>`;
-        if (nil) return `<span class="json-null">${nil}</span>`;
-        if (num) return `<span class="json-num">${num}</span>`;
-        if (bracket) return `<span class="json-bracket">${bracket}</span>`;
-        if (punct) return `<span class="json-punct">${punct}</span>`;
-        return match;
+      /("(?:[^"\\]|\\.)*")(\s*:)?|\b(true|false)\b|\b(null)\b|(-?\d+\.?\d*(?:[eE][+-]?\d+)?)/g,
+      (m, str, colon, bool, nil, num) => {
+        if (str) return colon ? `<span class="j-key">${esc(str)}</span>${colon}` : `<span class="j-str">${esc(str)}</span>`;
+        if (bool) return `<span class="j-bool">${bool}</span>`;
+        if (nil) return `<span class="j-null">${nil}</span>`;
+        if (num) return `<span class="j-num">${num}</span>`;
+        return esc(m);
       }
     );
   }
-
-  $: jsonResult = $keyDetail?.value.type === 'String' ? tryFormatJson($keyDetail.value.data) : null;
-
-  $: if ($keyDetail) {
-    editing = false;
-    renamingKey = false;
-    editingHashField = null;
-    if ($keyDetail.value.type === 'String') {
-      editValue = $keyDetail.value.data;
+  function parseJson(s: string): unknown | undefined {
+    const t = s?.trim();
+    if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined;
+    try {
+      return JSON.parse(t);
+    } catch {
+      return undefined;
     }
-    editTtl = $keyDetail.ttl >= 0 ? String($keyDetail.ttl) : '';
+  }
+  function pretty(s: string): string {
+    const v = parseJson(s);
+    return v === undefined ? s : JSON.stringify(v, null, 2);
+  }
+  function fmtBytes(n: number) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  }
+  function fmtTtl(s: number): string {
+    if (s < 0) return 'No expiry';
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+  }
+  function typeClass(t: string) {
+    return ['string', 'hash', 'list', 'set', 'zset', 'stream'].includes(t) ? `badge-${t}` : 'badge-unknown';
+  }
+
+  async function copy(text: string, what = 'Copied') {
+    await navigator.clipboard.writeText(text);
+    notifySuccess(what);
+  }
+
+  // ─── per-key state ────────────────────────────────────
+  let filter = '';
+  let filterEl: HTMLInputElement | null = null;
+  let limit = PAGE;
+  let expandedRow: string | null = null;
+  let armed: string | null = null;
+  let armTimer: ReturnType<typeof setTimeout>;
+
+  let renaming = false;
+  let newName = '';
+  let editingTtl = false;
+  let ttlInput = '';
+  let editing = false;
+  let editValue = '';
+  let viewAs: 'text' | 'json' = 'json';
+  let wrap = true;
+  let showDeleteKey = false;
+
+  let rowEdit: { id: string; a: string; b: string } | null = null;
+  let adding = false;
+  let addA = '';
+  let addB = '';
+
+  let lastKey: string | null = null;
+  $: if ($keyDetail?.key !== lastKey) {
+    lastKey = $keyDetail?.key ?? null;
+    filter = '';
+    limit = PAGE;
+    expandedRow = null;
+    renaming = false;
+    editingTtl = false;
+    editing = false;
+    rowEdit = null;
+    adding = false;
+    armed = null;
+  }
+
+  // Live TTL countdown
+  let now = Date.now();
+  let loadedAt = Date.now();
+  $: if ($keyDetail) loadedAt = Date.now();
+  const clock = setInterval(() => (now = Date.now()), 1000);
+  onDestroy(() => clearInterval(clock));
+  $: liveTtl = $keyDetail
+    ? $keyDetail.ttl > 0
+      ? Math.max(0, $keyDetail.ttl - Math.floor((now - loadedAt) / 1000))
+      : $keyDetail.ttl
+    : -1;
+
+  $: d = $keyDetail;
+  $: q = filter.trim();
+  $: ql = q.toLowerCase();
+
+  // String
+  $: strVal = d?.value.type === 'String' ? d.value.data : '';
+  $: strJson = d?.value.type === 'String' && strVal.length <= MAX_HIGHLIGHT ? parseJson(strVal) : undefined;
+  $: isJson = strJson !== undefined;
+  $: strPretty = isJson ? JSON.stringify(strJson, null, 2) : strVal;
+  $: strHtml =
+    d?.value.type !== 'String'
+      ? ''
+      : isJson && viewAs === 'json'
+        ? highlightHtml(highlightJson(strPretty), q)
+        : strVal.length > MAX_HIGHLIGHT
+          ? esc(strVal)
+          : highlightText(strVal, q);
+  $: strMatches = d?.value.type === 'String' && q ? countMatches(isJson && viewAs === 'json' ? strPretty : strVal, q) : 0;
+
+  // Collections
+  $: hashRows =
+    d?.value.type === 'Hash'
+      ? (d.value.data as HashField[]).filter((r) => !ql || r.field.toLowerCase().includes(ql) || r.value.toLowerCase().includes(ql))
+      : [];
+  $: listRows =
+    d?.value.type === 'List' || d?.value.type === 'Set'
+      ? (d.value.data as string[]).map((v, i) => ({ v, i })).filter((r) => !ql || r.v.toLowerCase().includes(ql))
+      : [];
+  $: zRows =
+    d?.value.type === 'ZSet'
+      ? (d.value.data as ZSetMember[]).filter((r) => !ql || r.member.toLowerCase().includes(ql) || String(r.score).includes(ql))
+      : [];
+  $: loadedCount = d && d.value.type !== 'String' && d.value.type !== 'Unknown' ? (d.value.data as unknown[]).length : 0;
+  $: shownCount = d?.value.type === 'Hash' ? hashRows.length : d?.value.type === 'ZSet' ? zRows.length : listRows.length;
+
+  // ─── actions ──────────────────────────────────────────
+  function arm(id: string, fn: () => void) {
+    if (armed === id) {
+      armed = null;
+      clearTimeout(armTimer);
+      fn();
+      return;
+    }
+    armed = id;
+    clearTimeout(armTimer);
+    armTimer = setTimeout(() => (armed = null), 2500);
+  }
+
+  async function startRename() {
+    if (!d) return;
+    newName = d.key;
+    renaming = true;
+    await tick();
+    (document.getElementById('kd-rename') as HTMLInputElement | null)?.select();
+  }
+  async function saveRename() {
+    if (!d) return;
+    const n = newName.trim();
+    if (!n || n === d.key) {
+      renaming = false;
+      return;
+    }
+    if (await renameRedisKey(d.key, n)) renaming = false;
+  }
+
+  async function startTtl() {
+    if (!d) return;
+    ttlInput = liveTtl > 0 ? String(liveTtl) : '';
+    editingTtl = true;
+    await tick();
+    (document.getElementById('kd-ttl') as HTMLInputElement | null)?.select();
+  }
+  async function saveTtl(persist = false) {
+    if (!d) return;
+    const v = ttlInput.trim();
+    const n = persist || !v ? -1 : Number(v);
+    if (!Number.isInteger(n) || (n < 1 && n !== -1)) return;
+    if (await updateKeyTtl(d.key, n)) editingTtl = false;
   }
 
   function startEdit() {
-    if ($keyDetail?.value.type === 'String') {
-      editValue = $keyDetail.value.data;
-      editing = true;
-    }
+    if (!d || d.value.type !== 'String' || d.truncated) return;
+    editValue = strVal;
+    editing = true;
   }
-
   async function saveEdit() {
-    if ($keyDetail) {
-      const ttl = editTtl.trim() ? parseInt(editTtl) : undefined;
-      await updateKeyValue($keyDetail.key, editValue, ttl);
-      editing = false;
+    if (!d) return;
+    const ttl = liveTtl > 0 ? liveTtl : undefined; // SET would otherwise drop the expiry
+    if (await updateKeyValue(d.key, editValue, ttl)) editing = false;
+  }
+  function formatEdit(minify: boolean) {
+    const v = parseJson(editValue);
+    if (v !== undefined) editValue = minify ? JSON.stringify(v) : JSON.stringify(v, null, 2);
+  }
+  $: editIsJson = editing && parseJson(editValue) !== undefined;
+
+  function startRowEdit(id: string, a: string, b: string) {
+    rowEdit = { id, a, b };
+    expandedRow = null;
+  }
+  async function saveRowEdit() {
+    if (!d || !rowEdit) return;
+    const { id, a, b } = rowEdit;
+    let ok = false;
+    if (d.value.type === 'Hash') {
+      const oldField = id.slice(2);
+      ok = a === oldField ? await updateHashField(d.key, a, b) : await renameHashField(d.key, oldField, a, b);
+    } else if (d.value.type === 'List') {
+      ok = await setListItem(d.key, Number(id.slice(2)), b);
+    } else if (d.value.type === 'ZSet') {
+      const score = Number(a);
+      if (!Number.isFinite(score)) return;
+      ok = await addZSetMember(d.key, score, b);
+    }
+    if (ok) rowEdit = null;
+  }
+
+  async function openAdd() {
+    adding = true;
+    addA = d?.value.type === 'ZSet' ? '0' : '';
+    addB = '';
+    await tick();
+    (document.getElementById('kd-add-first') as HTMLInputElement | null)?.focus();
+  }
+  async function saveAdd() {
+    if (!d) return;
+    let ok = false;
+    switch (d.value.type) {
+      case 'Hash':
+        if (!addA.trim()) return;
+        ok = await updateHashField(d.key, addA.trim(), addB);
+        break;
+      case 'List':
+        ok = await addListItem(d.key, addB);
+        break;
+      case 'Set':
+        if (!addB) return;
+        ok = await addSetMember(d.key, addB);
+        break;
+      case 'ZSet': {
+        const s = Number(addA || '0');
+        if (!addB || !Number.isFinite(s)) return;
+        ok = await addZSetMember(d.key, s, addB);
+        break;
+      }
+    }
+    if (ok) {
+      addA = d.value.type === 'ZSet' ? '0' : '';
+      addB = '';
+      (document.getElementById('kd-add-first') as HTMLInputElement | null)?.focus();
     }
   }
 
-  function cancelEdit() {
-    editing = false;
-    if ($keyDetail?.value.type === 'String') {
-      editValue = $keyDetail.value.data;
+  function valueForCopy(): string {
+    if (!d) return '';
+    if (d.value.type === 'String') return strVal;
+    if (d.value.type === 'Hash') return JSON.stringify(Object.fromEntries((d.value.data as HashField[]).map((r) => [r.field, r.value])), null, 2);
+    return JSON.stringify(d.value.data, null, 2);
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (!d) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'f' && filterEl) {
+      e.preventDefault();
+      filterEl.focus();
+      filterEl.select();
+    } else if (mod && e.key.toLowerCase() === 's' && editing) {
+      e.preventDefault();
+      saveEdit();
+    } else if (e.key === 'F2' && !renaming) {
+      e.preventDefault();
+      startRename();
     }
   }
 
-  function startRename() {
-    if ($keyDetail) {
-      newKeyName = $keyDetail.key;
-      renamingKey = true;
+  function rowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      saveRowEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      rowEdit = null;
     }
   }
-
-  async function saveRename() {
-    if ($keyDetail && newKeyName.trim() && newKeyName !== $keyDetail.key) {
-      await renameRedisKey($keyDetail.key, newKeyName.trim());
-      renamingKey = false;
+  function addKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      saveAdd();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      adding = false;
     }
-  }
-
-  async function saveTtl() {
-    if ($keyDetail) {
-      const ttl = editTtl.trim() ? parseInt(editTtl) : -1;
-      await updateKeyTtl($keyDetail.key, ttl);
-    }
-  }
-
-  function askDeleteKey() {
-    showDeleteConfirm = true;
-  }
-
-  async function doDeleteKey() {
-    if ($keyDetail) {
-      await deleteSelectedKeys([$keyDetail.key]);
-    }
-    showDeleteConfirm = false;
-  }
-
-  function startEditHashField(field: string, value: string) {
-    editingHashField = field;
-    editingHashValue = value;
-  }
-
-  async function saveHashFieldEdit() {
-    if ($keyDetail && editingHashField !== null) {
-      await updateHashField($keyDetail.key, editingHashField, editingHashValue);
-      editingHashField = null;
-    }
-  }
-
-  async function handleDeleteHashField(field: string) {
-    if ($keyDetail) {
-      await removeHashField($keyDetail.key, field);
-    }
-  }
-
-  async function handleAddHashField() {
-    if ($keyDetail && newHashField.trim()) {
-      await updateHashField($keyDetail.key, newHashField.trim(), newHashValue);
-      newHashField = '';
-      newHashValue = '';
-    }
-  }
-
-  async function handleAddListItem() {
-    if ($keyDetail && newListItem.trim()) {
-      await addListItem($keyDetail.key, newListItem.trim());
-      newListItem = '';
-    }
-  }
-
-  async function handleAddSetMember() {
-    if ($keyDetail && newSetMember.trim()) {
-      await addSetMember($keyDetail.key, newSetMember.trim());
-      newSetMember = '';
-    }
-  }
-
-  async function handleDeleteListItem(item: string) {
-    if ($keyDetail) {
-      await deleteListItem($keyDetail.key, item);
-    }
-  }
-
-  async function handleDeleteSetMember(member: string) {
-    if ($keyDetail) {
-      await deleteSetMember($keyDetail.key, member);
-    }
-  }
-
-  async function handleAddZSetMember() {
-    if ($keyDetail && newZSetMember.trim()) {
-      const score = parseFloat(newZSetScore.trim()) || 0;
-      await addZSetMember($keyDetail.key, score, newZSetMember.trim());
-      newZSetMember = '';
-      newZSetScore = '0';
-    }
-  }
-
-  async function handleDeleteZSetMember(member: string) {
-    if ($keyDetail) {
-      await deleteZSetMember($keyDetail.key, member);
-    }
-  }
-
-  function formatTtl(seconds: number): string {
-    if (seconds < 0) return 'No expiry';
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-    return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
-  }
-
-  function getTypeBadgeClass(type: string): string {
-    const t = type.toLowerCase();
-    const classes: Record<string, string> = {
-      string: 'badge-string',
-      hash: 'badge-hash',
-      list: 'badge-list',
-      set: 'badge-set',
-      zset: 'badge-zset',
-    };
-    return classes[t] || 'badge-unknown';
-  }
-
-  let copyStatus: Record<string, boolean> = {};
-
-  async function copyText(text: string, id: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      copyStatus = { ...copyStatus, [id]: true };
-      setTimeout(() => {
-        copyStatus = { ...copyStatus, [id]: false };
-      }, 2000);
-    } catch (err) {
-      console.error('Failed to copy', err);
-    }
-  }
-
-  function getValueString(): string {
-    if (!$keyDetail) return '';
-    if ($keyDetail.value.type === 'String') return $keyDetail.value.data;
-    return JSON.stringify($keyDetail.value.data, null, 2);
   }
 </script>
 
-<svelte:window on:keydown={handleWindowKeydown} />
+<svelte:window on:keydown={onKey} />
 
-<div class="key-detail">
-  {#if $isLoadingDetail}
-    <div class="loading-state">
-      <span class="animate-spin" style="font-size: 24px;">⟳</span>
-      <p class="text-muted">Loading key details...</p>
-    </div>
-  {:else if !$keyDetail}
-    <div class="empty-state">
-      <div class="empty-icon">
-        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="1.5">
-          <rect x="3" y="3" width="18" height="18" rx="3"/>
-          <path d="M9 9h6M9 13h4"/>
-        </svg>
-      </div>
-      <p>Select a key to view details</p>
-      <p class="text-muted">Click on a key from the list</p>
+<div class="kd">
+  {#if $isLoadingDetail}<div class="progress"></div>{/if}
+
+  {#if !d}
+    <div class="empty">
+      {#if $isLoadingDetail}
+        <span class="animate-spin"><Icons name="refresh" size={18} /></span>
+      {:else}
+        <Icons name="key" size={28} strokeWidth={1.5} />
+        <p>Select a key to inspect it</p>
+        <div class="shortcuts">
+          <span><kbd>Ctrl</kbd> <kbd>K</kbd> search keys</span>
+          <span><kbd>↑</kbd> <kbd>↓</kbd> move in list</span>
+          <span><kbd>Space</kbd> check</span>
+          <span><kbd>Del</kbd> delete</span>
+          <span><kbd>Ctrl</kbd> <kbd>N</kbd> new key</span>
+          <span><kbd>F5</kbd> reload keys</span>
+        </div>
+      {/if}
     </div>
   {:else}
-    <div class="detail-content animate-fade">
-      <!-- Header -->
-      <div class="detail-header">
-        <div class="key-info">
-          {#if renamingKey}
-            <div class="rename-row">
-              <input class="input input-mono" bind:value={newKeyName} on:keydown={(e) => e.key === 'Enter' && saveRename()} />
-              <button class="btn btn-sm btn-primary" on:click={saveRename}>Save</button>
-              <button class="btn btn-sm" on:click={() => renamingKey = false}>Cancel</button>
-            </div>
-          {:else}
-            <div class="key-title-wrapper">
-              <h3 class="key-title mono truncate" title={$keyDetail.key}>{$keyDetail.key}</h3>
-              <button class="btn btn-sm btn-icon copy-btn" on:click={() => copyText($keyDetail.key, 'key')} title="Copy Key">
-                {#if copyStatus['key']}
-                  <Icons name="check" size={13} />
-                {:else}
-                  <Icons name="copy" size={13} />
-                {/if}
-              </button>
-            </div>
-          {/if}
-          <div class="key-meta">
-            <span class="badge {getTypeBadgeClass($keyDetail.key_type)}">{$keyDetail.key_type}</span>
-            <span class="meta-item" title="Size">{$keyDetail.size} {$keyDetail.key_type === 'string' ? 'bytes' : 'items'}</span>
-            <span class="meta-item" title="TTL" style="display: inline-flex; align-items: center; gap: 4px;">
-              <Icons name="clock" size={12} />
-              <span>{formatTtl($keyDetail.ttl)}</span>
-            </span>
-          </div>
-        </div>
-        <div class="detail-actions">
-          <button class="btn btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" on:click={() => copyText(getValueString(), 'val')} title="Copy Value">
-            {#if copyStatus['val']}
-              <Icons name="check" size={13} />
-              <span>Copied</span>
-            {:else}
-              <Icons name="copy" size={13} />
-              <span>Copy</span>
-            {/if}
-          </button>
-          <button class="btn btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" on:click={startRename} title="Rename key">
-            <Icons name="edit" size={13} />
-            <span>Rename</span>
-          </button>
-          <button class="btn btn-sm btn-icon" on:click={() => loadKeyDetail($keyDetail.key)} title="Refresh">
-            <Icons name="refresh" size={13} />
-          </button>
-          <button class="btn btn-sm btn-icon btn-danger" on:click={askDeleteKey} title="Delete key">
-            <Icons name="trash" size={13} />
-          </button>
-        </div>
-      </div>
-
-      <!-- TTL Editor -->
-      <div class="ttl-row">
-        <label class="text-muted" for="ttl-field" style="display: inline-flex; align-items: center; gap: 4px;">
-          <Icons name="clock" size={12} />
-          <span>TTL (seconds):</span>
-        </label>
-        <input id="ttl-field" class="input input-mono" style="width: 140px;" bind:value={editTtl} placeholder="No expiry" />
-        <button class="btn btn-sm" on:click={saveTtl}>Set TTL</button>
-      </div>
-
-      <!-- Value Display -->
-      <div class="value-section">
-        <!-- Result Search Bar -->
-        {#if !editing}
-          <div class="result-search-bar animate-fade">
-            <div class="result-search-input-wrap">
-              <span class="result-search-icon">
-                <Icons name="search" size={13} />
-              </span>
-              <input
-                type="text"
-                class="input input-sm result-search-input"
-                bind:this={resultSearchInputEl}
-                bind:value={resultSearchQuery}
-                placeholder={getSearchPlaceholder($keyDetail.value.type)}
-                on:keydown={handleSearchKeydown}
-                spellcheck="false"
-              />
-              {#if resultSearchQuery}
-                <button
-                  type="button"
-                  class="btn btn-sm btn-icon clear-search-btn"
-                  on:click={() => { resultSearchQuery = ''; resultSearchInputEl?.focus(); }}
-                  title="Clear search (Esc)"
-                >
-                  <Icons name="close" size={12} />
-                </button>
-              {/if}
-            </div>
-
-            {#if resultSearchQuery.trim()}
-              <div class="search-match-badge animate-fade">
-                {#if $keyDetail.value.type === 'Hash'}
-                  <span class:no-match={filteredHashData.length === 0}>
-                    {filteredHashData.length} / {($keyDetail.value.data as HashField[]).length} fields
-                  </span>
-                {:else if $keyDetail.value.type === 'List'}
-                  <span class:no-match={filteredListData.length === 0}>
-                    {filteredListData.length} / {($keyDetail.value.data as string[]).length} items
-                  </span>
-                {:else if $keyDetail.value.type === 'Set'}
-                  <span class:no-match={filteredSetData.length === 0}>
-                    {filteredSetData.length} / {($keyDetail.value.data as string[]).length} members
-                  </span>
-                {:else if $keyDetail.value.type === 'ZSet'}
-                  <span class:no-match={filteredZSetData.length === 0}>
-                    {filteredZSetData.length} / {($keyDetail.value.data as ZSetMember[]).length} members
-                  </span>
-                {:else if $keyDetail.value.type === 'String'}
-                  <span class:no-match={stringMatchCount === 0}>
-                    {stringMatchCount} {stringMatchCount === 1 ? 'match' : 'matches'}
-                  </span>
-                {/if}
-              </div>
-            {/if}
-          </div>
-        {/if}
-
-        {#if $keyDetail.value.type === 'String'}
-          <div class="value-header">
-            <span class="text-muted">Value</span>
-            {#if editing}
-              <div class="value-actions">
-                <button class="btn btn-sm btn-primary" style="display: inline-flex; align-items: center; gap: 4px;" on:click={saveEdit}>
-                  <Icons name="save" size={13} />
-                  <span>Save</span>
-                </button>
-                <button class="btn btn-sm" on:click={cancelEdit}>Cancel</button>
-              </div>
-            {:else}
-              <button class="btn btn-sm" style="display: inline-flex; align-items: center; gap: 4px;" on:click={startEdit}>
-                <Icons name="edit" size={13} />
-                <span>Edit</span>
-              </button>
-            {/if}
-          </div>
-          {#if editing}
-            <textarea class="value-editor mono" bind:value={editValue} rows="10"></textarea>
-          {:else if jsonResult?.isJson}
-            <div class="json-toolbar">
-              <span class="badge badge-string">JSON</span>
-              <button class="btn btn-sm" on:click={() => jsonFormatted = !jsonFormatted}>
-                {jsonFormatted ? 'Raw' : 'Formatted'}
-              </button>
-            </div>
-            {#if jsonFormatted}
-              <pre class="value-display mono json-display">{@html resultSearchQuery.trim() ? highlightInsideHtml(jsonResult.highlighted, resultSearchQuery) : jsonResult.highlighted}</pre>
-            {:else}
-              <pre class="value-display mono">{@html resultSearchQuery.trim() ? highlightText($keyDetail.value.data, resultSearchQuery) : escapeHtml($keyDetail.value.data)}</pre>
-            {/if}
-          {:else}
-            <pre class="value-display mono">{@html resultSearchQuery.trim() ? highlightText($keyDetail.value.data, resultSearchQuery) : escapeHtml($keyDetail.value.data)}</pre>
-          {/if}
-
-        {:else if $keyDetail.value.type === 'Hash'}
-          <div class="value-header">
-            <span class="text-muted">
-              Hash Fields ({filteredHashData.length}{#if filteredHashData.length !== $keyDetail.size} of {$keyDetail.size}{/if})
-            </span>
-          </div>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>Field</th>
-                  <th>Value</th>
-                  <th style="width: 80px;">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#if filteredHashData.length === 0}
-                  <tr>
-                    <td colspan="3" class="no-matches-cell">
-                      <div class="no-matches-content">
-                        <span>No fields matching "<strong>{resultSearchQuery}</strong>"</span>
-                        <button class="btn btn-sm" on:click={() => resultSearchQuery = ''}>Clear filter</button>
-                      </div>
-                    </td>
-                  </tr>
-                {:else}
-                  {#each filteredHashData.slice(0, visibleLimit) as item}
-                    <tr>
-                      <td class="mono">
-                        {#if resultSearchQuery.trim()}
-                          {@html highlightText(item.field, resultSearchQuery)}
-                        {:else}
-                          {item.field}
-                        {/if}
-                      </td>
-                      <td class="mono">
-                        {#if editingHashField === item.field}
-                          <input class="input input-mono" bind:value={editingHashValue} on:keydown={(e) => e.key === 'Enter' && saveHashFieldEdit()} />
-                        {:else}
-                          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
-                            <span class="cell-value" title={item.value}>
-                              {#if resultSearchQuery.trim()}
-                                {@html highlightText(item.value, resultSearchQuery)}
-                              {:else}
-                                {item.value}
-                              {/if}
-                            </span>
-                            <button class="btn btn-sm btn-icon copy-btn" on:click={() => copyText(item.value, `hf_${item.field}`)} title="Copy field value">
-                              {#if copyStatus[`hf_${item.field}`]}
-                                <Icons name="check" size={12} />
-                              {:else}
-                                <Icons name="copy" size={12} />
-                              {/if}
-                            </button>
-                          </div>
-                        {/if}
-                      </td>
-                      <td>
-                        {#if editingHashField === item.field}
-                          <button class="btn btn-sm btn-primary" on:click={saveHashFieldEdit}>
-                            <Icons name="check" size={12} />
-                          </button>
-                        {:else}
-                          <div style="display: flex; gap: 4px;">
-                            <button class="btn btn-sm btn-icon" on:click={() => startEditHashField(item.field, item.value)} title="Edit field">
-                              <Icons name="edit" size={12} />
-                            </button>
-                            <button class="btn btn-sm btn-icon btn-danger" on:click={() => handleDeleteHashField(item.field)} title="Delete field">
-                              <Icons name="trash" size={12} />
-                            </button>
-                          </div>
-                        {/if}
-                      </td>
-                    </tr>
-                  {/each}
-                {/if}
-              </tbody>
-            </table>
-          </div>
-          {#if filteredHashData.length > visibleLimit}
-            <div class="detail-load-more">
-              <button class="btn btn-sm" on:click={showMoreDetailRows}>
-                Show more ({Math.min(visibleLimit, filteredHashData.length)} / {filteredHashData.length})
-              </button>
-            </div>
-          {/if}
-          <div class="add-row">
-            <input class="input input-mono" bind:value={newHashField} placeholder="Field name" />
-            <input class="input input-mono" bind:value={newHashValue} placeholder="Value" />
-            <button class="btn btn-sm btn-primary" style="display: inline-flex; align-items: center; gap: 4px;" on:click={handleAddHashField}>
-              <Icons name="plus" size={12} />
-              <span>Add</span>
-            </button>
-          </div>
-
-        {:else if $keyDetail.value.type === 'List'}
-          <div class="value-header">
-            <span class="text-muted">
-              List Items ({filteredListData.length}{#if filteredListData.length !== $keyDetail.size} of {$keyDetail.size}{/if})
-            </span>
-          </div>
-          {#if filteredListData.length === 0}
-            <div class="no-matches-box">
-              <span>No items matching "<strong>{resultSearchQuery}</strong>"</span>
-              <button class="btn btn-sm" on:click={() => resultSearchQuery = ''}>Clear filter</button>
-            </div>
-          {:else}
-            <div class="list-items">
-              {#each filteredListData.slice(0, visibleLimit) as { item, originalIndex }}
-                <div class="list-item">
-                  <span class="item-index">{originalIndex}</span>
-                  <span class="mono truncate cell-item-text" title={item}>
-                    {#if resultSearchQuery.trim()}
-                      {@html highlightText(item, resultSearchQuery)}
-                    {:else}
-                      {item}
-                    {/if}
-                  </span>
-                  <div class="item-actions">
-                    <button class="btn btn-sm btn-icon copy-btn" on:click={() => copyText(item, `li_${originalIndex}`)} title="Copy item value">
-                      {#if copyStatus[`li_${originalIndex}`]}
-                        <Icons name="check" size={12} />
-                      {:else}
-                        <Icons name="copy" size={12} />
-                      {/if}
-                    </button>
-                    <button class="btn btn-sm btn-icon btn-danger" on:click={() => handleDeleteListItem(item)} title="Delete item from list">
-                      <Icons name="trash" size={12} />
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-            {#if filteredListData.length > visibleLimit}
-              <div class="detail-load-more">
-                <button class="btn btn-sm" on:click={showMoreDetailRows}>
-                  Show more ({Math.min(visibleLimit, filteredListData.length)} / {filteredListData.length})
-                </button>
-              </div>
-            {/if}
-          {/if}
-          <div class="add-row">
-            <input class="input input-mono" bind:value={newListItem} placeholder="New item value" on:keydown={(e) => e.key === 'Enter' && handleAddListItem()} />
-            <button class="btn btn-sm btn-primary" style="display: inline-flex; align-items: center; gap: 4px;" on:click={handleAddListItem}>
-              <Icons name="plus" size={12} />
-              <span>Add</span>
-            </button>
-          </div>
-
-        {:else if $keyDetail.value.type === 'Set'}
-          <div class="value-header">
-            <span class="text-muted">
-              Set Members ({filteredSetData.length}{#if filteredSetData.length !== $keyDetail.size} of {$keyDetail.size}{/if})
-            </span>
-          </div>
-          {#if filteredSetData.length === 0}
-            <div class="no-matches-box">
-              <span>No members matching "<strong>{resultSearchQuery}</strong>"</span>
-              <button class="btn btn-sm" on:click={() => resultSearchQuery = ''}>Clear filter</button>
-            </div>
-          {:else}
-            <div class="list-items">
-              {#each filteredSetData.slice(0, visibleLimit) as { item, originalIndex }}
-                <div class="list-item">
-                  <span class="mono truncate cell-item-text" title={item}>
-                    {#if resultSearchQuery.trim()}
-                      {@html highlightText(item, resultSearchQuery)}
-                    {:else}
-                      {item}
-                    {/if}
-                  </span>
-                  <div class="item-actions">
-                    <button class="btn btn-sm btn-icon copy-btn" on:click={() => copyText(item, `set_${originalIndex}`)} title="Copy member value">
-                      {#if copyStatus[`set_${originalIndex}`]}
-                        <Icons name="check" size={12} />
-                      {:else}
-                        <Icons name="copy" size={12} />
-                      {/if}
-                    </button>
-                    <button class="btn btn-sm btn-icon btn-danger" on:click={() => handleDeleteSetMember(item)} title="Delete member from set">
-                      <Icons name="trash" size={12} />
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-            {#if filteredSetData.length > visibleLimit}
-              <div class="detail-load-more">
-                <button class="btn btn-sm" on:click={showMoreDetailRows}>
-                  Show more ({Math.min(visibleLimit, filteredSetData.length)} / {filteredSetData.length})
-                </button>
-              </div>
-            {/if}
-          {/if}
-          <div class="add-row">
-            <input class="input input-mono" bind:value={newSetMember} placeholder="New member" on:keydown={(e) => e.key === 'Enter' && handleAddSetMember()} />
-            <button class="btn btn-sm btn-primary" style="display: inline-flex; align-items: center; gap: 4px;" on:click={handleAddSetMember}>
-              <Icons name="plus" size={12} />
-              <span>Add</span>
-            </button>
-          </div>
-
-        {:else if $keyDetail.value.type === 'ZSet'}
-          <div class="value-header">
-            <span class="text-muted">
-              Sorted Set ({filteredZSetData.length}{#if filteredZSetData.length !== $keyDetail.size} of {$keyDetail.size}{/if})
-            </span>
-          </div>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th style="width: 120px;">Score</th>
-                  <th>Member</th>
-                  <th style="width: 80px;">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#if filteredZSetData.length === 0}
-                  <tr>
-                    <td colspan="3" class="no-matches-cell">
-                      <div class="no-matches-content">
-                        <span>No members matching "<strong>{resultSearchQuery}</strong>"</span>
-                        <button class="btn btn-sm" on:click={() => resultSearchQuery = ''}>Clear filter</button>
-                      </div>
-                    </td>
-                  </tr>
-                {:else}
-                  {#each filteredZSetData.slice(0, visibleLimit) as item, i}
-                    <tr>
-                      <td class="mono text-accent">
-                        {#if resultSearchQuery.trim()}
-                          {@html highlightText(String(item.score), resultSearchQuery)}
-                        {:else}
-                          {item.score}
-                        {/if}
-                      </td>
-                      <td class="mono">
-                        {#if resultSearchQuery.trim()}
-                          {@html highlightText(item.member, resultSearchQuery)}
-                        {:else}
-                          {item.member}
-                        {/if}
-                      </td>
-                      <td>
-                        <div style="display: flex; gap: 4px;">
-                          <button class="btn btn-sm btn-icon copy-btn" on:click={() => copyText(item.member, `zset_${i}`)} title="Copy member">
-                            {#if copyStatus[`zset_${i}`]}
-                              <Icons name="check" size={12} />
-                            {:else}
-                              <Icons name="copy" size={12} />
-                            {/if}
-                          </button>
-                          <button class="btn btn-sm btn-icon btn-danger" on:click={() => handleDeleteZSetMember(item.member)} title="Delete member from zset">
-                            <Icons name="trash" size={12} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  {/each}
-                {/if}
-              </tbody>
-            </table>
-          </div>
-          {#if filteredZSetData.length > visibleLimit}
-            <div class="detail-load-more">
-              <button class="btn btn-sm" on:click={showMoreDetailRows}>
-                Show more ({Math.min(visibleLimit, filteredZSetData.length)} / {filteredZSetData.length})
-              </button>
-            </div>
-          {/if}
-          <div class="add-row">
-            <input class="input input-mono" style="max-width: 110px;" type="number" step="any" bind:value={newZSetScore} placeholder="Score" />
-            <input class="input input-mono" bind:value={newZSetMember} placeholder="New member name" on:keydown={(e) => e.key === 'Enter' && handleAddZSetMember()} />
-            <button class="btn btn-sm btn-primary" style="display: inline-flex; align-items: center; gap: 4px;" on:click={handleAddZSetMember}>
-              <Icons name="plus" size={12} />
-              <span>Add</span>
-            </button>
-          </div>
-
+    <!-- ─── Header ───────────────────────────────── -->
+    <header class="head">
+      <div class="title-row">
+        <span class="type-tag {typeClass(d.key_type)}">{d.key_type}</span>
+        {#if renaming}
+          <input
+            id="kd-rename"
+            class="input input-mono input-sm rename"
+            bind:value={newName}
+            on:keydown={(e) => {
+              if (e.key === 'Enter') saveRename();
+              if (e.key === 'Escape') { e.stopPropagation(); renaming = false; }
+            }}
+            spellcheck="false"
+          />
+          <button class="btn btn-sm btn-primary" on:click={saveRename}>Rename</button>
+          <button class="btn btn-sm" on:click={() => (renaming = false)}>Cancel</button>
         {:else}
-          <pre class="value-display mono">{@html resultSearchQuery.trim() ? highlightText($keyDetail.value.data, resultSearchQuery) : escapeHtml($keyDetail.value.data)}</pre>
+          <h2 class="key selectable" title={d.key}>{d.key}</h2>
+          <div class="actions">
+            <button class="icon-btn" on:click={() => copy(d?.key ?? '', 'Key name copied')} title="Copy key name"><Icons name="copy" size={13} /></button>
+            <button class="icon-btn" on:click={startRename} title="Rename (F2)"><Icons name="edit" size={13} /></button>
+            <button class="icon-btn" on:click={() => d && loadKeyDetail(d.key)} title="Reload"><Icons name="refresh" size={13} /></button>
+            <button class="icon-btn danger" on:click={() => (showDeleteKey = true)} title="Delete key"><Icons name="trash" size={13} /></button>
+          </div>
         {/if}
       </div>
-    </div>
-  {/if}
 
-  {#if showDeleteConfirm}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="confirm-overlay" on:click={() => showDeleteConfirm = false}>
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="confirm-modal animate-fade" on:click|stopPropagation>
-        <p>Delete key <strong class="mono">{$keyDetail?.key}</strong>?</p>
-        <p class="text-muted" style="font-size: 11px; margin-top: 4px;">This action cannot be undone.</p>
-        <div class="confirm-actions">
-          <button class="btn btn-sm" on:click={() => showDeleteConfirm = false}>Cancel</button>
-          <button class="btn btn-sm btn-danger" on:click={doDeleteKey}>Delete</button>
-        </div>
+      <div class="meta">
+        <span class="chip" title="Size">
+          {d.key_type === 'string' ? fmtBytes(d.size) : `${d.size.toLocaleString()} ${d.key_type === 'hash' ? 'fields' : 'items'}`}
+        </span>
+        {#if editingTtl}
+          <span class="ttl-edit">
+            <Icons name="clock" size={12} />
+            <input
+              id="kd-ttl"
+              class="input input-mono input-sm"
+              bind:value={ttlInput}
+              placeholder="seconds"
+              inputmode="numeric"
+              on:keydown={(e) => {
+                if (e.key === 'Enter') saveTtl();
+                if (e.key === 'Escape') { e.stopPropagation(); editingTtl = false; }
+              }}
+            />
+            <button class="btn btn-sm btn-primary" on:click={() => saveTtl()}>Set</button>
+            {#if d.ttl > 0}<button class="btn btn-sm" on:click={() => saveTtl(true)} title="Remove expiry (PERSIST)">Persist</button>{/if}
+            <button class="icon-btn" on:click={() => (editingTtl = false)}><Icons name="close" size={12} /></button>
+          </span>
+        {:else}
+          <button class="chip clickable" class:expiring={liveTtl >= 0 && liveTtl < 60} on:click={startTtl} title="Click to change TTL">
+            <Icons name="clock" size={11} />
+            {fmtTtl(liveTtl)}
+          </button>
+        {/if}
+        {#if d.truncated}
+          <span class="chip warn" title="Only part of this value was loaded">
+            <Icons name="alert" size={11} />
+            {#if d.key_type === 'string'}
+              Showing first {fmtBytes(strVal.length)} — read only
+            {:else}
+              Loaded {loadedCount.toLocaleString()} of {d.size.toLocaleString()}
+            {/if}
+          </span>
+          {#if d.key_type !== 'string' && loadedCount < 20000}
+            <button class="btn btn-sm btn-ghost" on:click={() => d && loadKeyDetail(d.key, Math.min(20000, Math.max(5000, loadedCount * 4)))}>Load more</button>
+          {/if}
+        {/if}
       </div>
+    </header>
+
+    <!-- ─── Toolbar ──────────────────────────────── -->
+    {#if d.value.type !== 'Unknown' && !editing}
+      <div class="toolbar">
+        <div class="filter">
+          <Icons name="search" size={12} />
+          <input
+            bind:this={filterEl}
+            bind:value={filter}
+            placeholder={d.value.type === 'String' ? 'Find in value (Ctrl+F)' : 'Filter (Ctrl+F)'}
+            spellcheck="false"
+            on:keydown={(e) => { if (e.key === 'Escape' && filter) { e.stopPropagation(); filter = ''; } }}
+          />
+          {#if q}
+            <span class="matches" class:none={(d.value.type === 'String' ? strMatches : shownCount) === 0}>
+              {#if d.value.type === 'String'}{strMatches} match{strMatches === 1 ? '' : 'es'}{:else}{shownCount} / {loadedCount}{/if}
+            </span>
+            <button class="icon-btn tiny" on:click={() => (filter = '')}><Icons name="close" size={10} /></button>
+          {/if}
+        </div>
+        <span class="spacer"></span>
+        {#if d.value.type === 'String'}
+          {#if isJson}
+            <div class="seg">
+              <button class:on={viewAs === 'json'} on:click={() => (viewAs = 'json')}>JSON</button>
+              <button class:on={viewAs === 'text'} on:click={() => (viewAs = 'text')}>Raw</button>
+            </div>
+          {/if}
+          <button class="icon-btn" class:active={wrap} on:click={() => (wrap = !wrap)} title="Word wrap"><Icons name="wrap" size={13} /></button>
+          <button class="btn btn-sm" on:click={() => copy(valueForCopy(), 'Value copied')}><Icons name="copy" size={12} /> Copy</button>
+          <button class="btn btn-sm" on:click={startEdit} disabled={d.truncated} title={d.truncated ? 'Value too large to edit here' : 'Edit value'}>
+            <Icons name="edit" size={12} /> Edit
+          </button>
+        {:else}
+          <button class="btn btn-sm" on:click={() => copy(valueForCopy(), 'Copied as JSON')} title="Copy loaded items as JSON"><Icons name="copy" size={12} /> Copy</button>
+          <button class="btn btn-sm" on:click={openAdd}>
+            <Icons name="plus" size={12} />
+            {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : 'Add member'}
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- ─── Body ─────────────────────────────────── -->
+    <div class="body">
+      {#if d.value.type === 'String'}
+        {#if editing}
+          <div class="editor">
+            <textarea class="code-area selectable" bind:value={editValue} spellcheck="false"></textarea>
+            <div class="editor-bar">
+              {#if editIsJson}
+                <button class="btn btn-sm btn-ghost" on:click={() => formatEdit(false)}><Icons name="braces" size={12} /> Format</button>
+                <button class="btn btn-sm btn-ghost" on:click={() => formatEdit(true)}>Minify</button>
+              {/if}
+              <span class="spacer"></span>
+              <span class="hint">{fmtBytes(new Blob([editValue]).size)} · <kbd>Ctrl</kbd>+<kbd>S</kbd></span>
+              <button class="btn btn-sm" on:click={() => (editing = false)}>Cancel</button>
+              <button class="btn btn-sm btn-primary" on:click={saveEdit}><Icons name="save" size={12} /> Save</button>
+            </div>
+          </div>
+        {:else}
+          <pre class="code selectable" class:wrap class:json={isJson && viewAs === 'json'}>{@html strHtml || '<span class="j-null">(empty string)</span>'}</pre>
+        {/if}
+
+      {:else if d.value.type === 'Hash' || d.value.type === 'List' || d.value.type === 'Set' || d.value.type === 'ZSet'}
+        {@const kind = d.value.type}
+        <div class="table">
+          <div class="thead">
+            {#if kind === 'Hash'}<span class="c-a">Field</span><span class="c-b">Value</span>
+            {:else if kind === 'List'}<span class="c-idx">#</span><span class="c-b">Element</span>
+            {:else if kind === 'Set'}<span class="c-b">Member</span>
+            {:else}<span class="c-score">Score</span><span class="c-b">Member</span>{/if}
+            <span class="c-act"></span>
+          </div>
+
+          {#if adding}
+            <div class="tr editing">
+              {#if kind === 'Hash'}
+                <input id="kd-add-first" class="input input-mono input-sm c-a" bind:value={addA} placeholder="field" on:keydown={addKeydown} />
+                <textarea class="input input-mono c-b" rows="1" bind:value={addB} placeholder="value" on:keydown={addKeydown}></textarea>
+              {:else if kind === 'ZSet'}
+                <input id="kd-add-first" class="input input-mono input-sm c-score" bind:value={addA} placeholder="score" on:keydown={addKeydown} />
+                <input class="input input-mono input-sm c-b" bind:value={addB} placeholder="member" on:keydown={addKeydown} />
+              {:else}
+                {#if kind === 'List'}<span class="c-idx muted">new</span>{/if}
+                <input id="kd-add-first" class="input input-mono input-sm c-b" bind:value={addB} placeholder={kind === 'List' ? 'value (RPUSH)' : 'member'} on:keydown={addKeydown} />
+              {/if}
+              <span class="c-act">
+                <button class="icon-btn ok" on:click={saveAdd} title="Add (Enter)"><Icons name="check" size={13} /></button>
+                <button class="icon-btn" on:click={() => (adding = false)} title="Cancel (Esc)"><Icons name="close" size={13} /></button>
+              </span>
+            </div>
+          {/if}
+
+          {#if kind === 'Hash'}
+            {#each hashRows.slice(0, limit) as r (r.field)}
+              {@const id = `h:${r.field}`}
+              {#if rowEdit?.id === id}
+                <div class="tr editing">
+                  <input class="input input-mono input-sm c-a" bind:value={rowEdit.a} on:keydown={rowKeydown} />
+                  <textarea class="input input-mono c-b" rows={Math.min(10, rowEdit.b.split('\n').length + 1)} bind:value={rowEdit.b} on:keydown={rowKeydown}></textarea>
+                  <span class="c-act">
+                    <button class="icon-btn ok" on:click={saveRowEdit} title="Save (Enter)"><Icons name="check" size={13} /></button>
+                    <button class="icon-btn" on:click={() => (rowEdit = null)} title="Cancel (Esc)"><Icons name="close" size={13} /></button>
+                  </span>
+                </div>
+              {:else}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div class="tr" class:open={expandedRow === id} on:click={() => (expandedRow = expandedRow === id ? null : id)} on:dblclick={() => startRowEdit(id, r.field, r.value)}>
+                  <span class="c-a cell">{@html highlightText(r.field, q)}</span>
+                  {#if expandedRow === id}
+                    <pre class="c-b cell full selectable">{pretty(r.value)}</pre>
+                  {:else}
+                    <span class="c-b cell">{@html highlightText(r.value.length > 400 ? r.value.slice(0, 400) + '…' : r.value, q)}</span>
+                  {/if}
+                  <span class="c-act">
+                    <button class="icon-btn" on:click|stopPropagation={() => copy(r.value, 'Value copied')} title="Copy value"><Icons name="copy" size={12} /></button>
+                    <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, r.field, r.value)} title="Edit"><Icons name="edit" size={12} /></button>
+                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && removeHashField(d.key, r.field))} title={armed === id ? 'Click again to delete' : 'Delete field'}>
+                      <Icons name={armed === id ? 'check' : 'trash'} size={12} />
+                    </button>
+                  </span>
+                </div>
+              {/if}
+            {/each}
+
+          {:else if kind === 'List' || kind === 'Set'}
+            {#each listRows.slice(0, limit) as r (r.i)}
+              {@const id = `l:${r.i}`}
+              {#if rowEdit?.id === id}
+                <div class="tr editing">
+                  <span class="c-idx muted">{r.i}</span>
+                  <textarea class="input input-mono c-b" rows={Math.min(10, rowEdit.b.split('\n').length + 1)} bind:value={rowEdit.b} on:keydown={rowKeydown}></textarea>
+                  <span class="c-act">
+                    <button class="icon-btn ok" on:click={saveRowEdit}><Icons name="check" size={13} /></button>
+                    <button class="icon-btn" on:click={() => (rowEdit = null)}><Icons name="close" size={13} /></button>
+                  </span>
+                </div>
+              {:else}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div class="tr" class:open={expandedRow === id} on:click={() => (expandedRow = expandedRow === id ? null : id)} on:dblclick={() => kind === 'List' && startRowEdit(id, '', r.v)}>
+                  {#if kind === 'List'}<span class="c-idx muted">{r.i}</span>{/if}
+                  {#if expandedRow === id}
+                    <pre class="c-b cell full selectable">{pretty(r.v)}</pre>
+                  {:else}
+                    <span class="c-b cell">{@html highlightText(r.v.length > 400 ? r.v.slice(0, 400) + '…' : r.v, q)}</span>
+                  {/if}
+                  <span class="c-act">
+                    <button class="icon-btn" on:click|stopPropagation={() => copy(r.v, 'Copied')} title="Copy"><Icons name="copy" size={12} /></button>
+                    {#if kind === 'List'}
+                      <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, '', r.v)} title="Edit (LSET)"><Icons name="edit" size={12} /></button>
+                    {/if}
+                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && (kind === 'List' ? deleteListIndex(d.key, r.i) : deleteSetMember(d.key, r.v)))} title={armed === id ? 'Click again to delete' : 'Delete'}>
+                      <Icons name={armed === id ? 'check' : 'trash'} size={12} />
+                    </button>
+                  </span>
+                </div>
+              {/if}
+            {/each}
+
+          {:else}
+            {#each zRows.slice(0, limit) as r (r.member)}
+              {@const id = `z:${r.member}`}
+              {#if rowEdit?.id === id}
+                <div class="tr editing">
+                  <input class="input input-mono input-sm c-score" bind:value={rowEdit.a} on:keydown={rowKeydown} inputmode="decimal" />
+                  <span class="c-b cell">{r.member}</span>
+                  <span class="c-act">
+                    <button class="icon-btn ok" on:click={saveRowEdit}><Icons name="check" size={13} /></button>
+                    <button class="icon-btn" on:click={() => (rowEdit = null)}><Icons name="close" size={13} /></button>
+                  </span>
+                </div>
+              {:else}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div class="tr" class:open={expandedRow === id} on:click={() => (expandedRow = expandedRow === id ? null : id)}>
+                  <span class="c-score cell num">{@html highlightText(String(r.score), q)}</span>
+                  {#if expandedRow === id}
+                    <pre class="c-b cell full selectable">{pretty(r.member)}</pre>
+                  {:else}
+                    <span class="c-b cell">{@html highlightText(r.member, q)}</span>
+                  {/if}
+                  <span class="c-act">
+                    <button class="icon-btn" on:click|stopPropagation={() => copy(r.member, 'Copied')} title="Copy member"><Icons name="copy" size={12} /></button>
+                    <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, String(r.score), r.member)} title="Edit score"><Icons name="edit" size={12} /></button>
+                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && deleteZSetMember(d.key, r.member))} title={armed === id ? 'Click again to delete' : 'Delete member'}>
+                      <Icons name={armed === id ? 'check' : 'trash'} size={12} />
+                    </button>
+                  </span>
+                </div>
+              {/if}
+            {/each}
+          {/if}
+
+          {#if shownCount === 0 && !adding}
+            <div class="none">{q ? `Nothing matches “${filter}”` : 'Empty'}</div>
+          {/if}
+        </div>
+        {#if shownCount > limit}
+          <div class="more">
+            <button class="btn btn-sm" on:click={() => (limit += PAGE * 2)}>Show more ({limit.toLocaleString()} of {shownCount.toLocaleString()})</button>
+          </div>
+        {/if}
+
+      {:else}
+        <div class="unsupported">
+          <Icons name="info" size={16} />
+          <span>{d.value.data}</span>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>
 
+{#if showDeleteKey && d}
+  {@const key = d.key}
+  <ConfirmDialog
+    title="Delete key"
+    confirmLabel="Delete"
+    danger
+    onConfirm={async () => {
+      showDeleteKey = false;
+      await deleteSelectedKeys([key]);
+    }}
+    onCancel={() => (showDeleteKey = false)}
+  >
+    Delete <strong class="mono">{key}</strong>? This cannot be undone.
+  </ConfirmDialog>
+{/if}
+
 <style>
-  .key-detail {
+  .kd {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
-    overflow: hidden;
+    min-height: 0;
+    background: var(--bg-app);
+  }
+  .progress {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    background-size: 50% 100%;
+    background-repeat: no-repeat;
+    animation: slide 0.9s linear infinite;
+    z-index: 5;
+  }
+  @keyframes slide {
+    from { background-position: -50% 0; }
+    to { background-position: 150% 0; }
   }
 
-  .loading-state, .empty-state {
+  .empty {
+    flex: 1;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    height: 100%;
-    gap: var(--gap-sm);
-    color: var(--text-secondary);
+    gap: 10px;
+    color: var(--text-muted);
   }
-  .empty-icon {
-    opacity: 0.3;
-    margin-bottom: var(--gap-md);
+  .empty p { font-size: 13px; color: var(--text-secondary); }
+  .shortcuts {
+    display: grid;
+    grid-template-columns: auto auto;
+    gap: 6px 22px;
+    margin-top: 8px;
+    font-size: 11.5px;
   }
 
-  .detail-content {
+  .head {
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    height: 100%;
-    overflow: hidden;
-  }
-
-  .detail-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    padding: var(--gap-lg);
-    border-bottom: 1px solid var(--border-primary);
-    gap: var(--gap-md);
-  }
-  .key-info {
-    flex: 1;
-    min-width: 0;
-  }
-  .key-title {
-    font-size: 14px;
-    font-weight: 600;
-    margin-bottom: var(--gap-sm);
-    word-break: break-all;
-  }
-  .key-title-wrapper {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-    margin-bottom: var(--gap-sm);
-  }
-  .key-title-wrapper .key-title {
-    margin-bottom: 0;
-  }
-  .copy-btn {
-    font-size: 14px;
-    padding: 2px 6px;
-    background: transparent;
-    border-color: transparent;
-    opacity: 0.5;
-    transition: all 0.2s;
-  }
-  .copy-btn:hover {
-    opacity: 1;
-    background: var(--bg-hover);
-  }
-  .key-meta {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-md);
-    font-size: 12px;
-  }
-  .meta-item {
-    color: var(--text-secondary);
-  }
-  .detail-actions {
-    display: flex;
-    gap: var(--gap-xs);
+    gap: 8px;
     flex-shrink: 0;
   }
-
-  .rename-row {
-    display: flex;
-    gap: var(--gap-sm);
-    align-items: center;
-    margin-bottom: var(--gap-sm);
-  }
-
-  .ttl-row {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-    padding: var(--gap-sm) var(--gap-lg);
-    border-bottom: 1px solid var(--border-primary);
-    font-size: 12px;
-  }
-
-  .value-section {
+  .title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .key {
     flex: 1;
-    overflow-y: auto;
-    padding: var(--gap-lg);
-  }
-  .value-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: var(--gap-md);
-    font-size: 12px;
-    font-weight: 500;
-  }
-  .value-actions {
-    display: flex;
-    gap: var(--gap-sm);
-  }
-
-  .value-display {
-    padding: var(--gap-md);
-    background: var(--bg-primary);
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-    white-space: pre-wrap;
-    word-break: break-all;
-    max-height: 400px;
-    overflow-y: auto;
-    font-size: 12px;
-    line-height: 1.6;
-  }
-
-  .json-toolbar {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-    margin-bottom: var(--gap-sm);
-  }
-  .json-display {
-    tab-size: 2;
-    -moz-tab-size: 2;
-  }
-  .json-display :global(.json-key) { color: #00d4ff; }
-  .json-display :global(.json-str) { color: #00e676; }
-  .json-display :global(.json-num) { color: #ffab40; }
-  .json-display :global(.json-bool) { color: #ce93d8; }
-  .json-display :global(.json-null) { color: #ff5252; font-style: italic; }
-  .json-display :global(.json-bracket) { color: #78909c; font-weight: 600; }
-  .json-display :global(.json-punct) { color: #546e7a; }
-  .value-editor {
-    width: 100%;
-    padding: var(--gap-md);
-    background: var(--bg-primary);
-    border: 1px solid var(--border-accent);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
+    min-width: 0;
     font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.6;
-    resize: vertical;
-    outline: none;
-  }
-
-  /* Table */
-  .table-container {
-    overflow: auto;
-    max-height: 400px;
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-  }
-  th {
-    position: sticky;
-    top: 0;
-    background: var(--bg-tertiary);
-    padding: var(--gap-sm) var(--gap-md);
-    text-align: left;
+    font-size: 13.5px;
     font-weight: 500;
-    color: var(--text-secondary);
-    border-bottom: 1px solid var(--border-primary);
-  }
-  td {
-    padding: var(--gap-xs) var(--gap-md);
-    border-bottom: 1px solid var(--border-primary);
-    max-width: 300px;
-  }
-  .cell-value {
-    display: block;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    max-width: 250px;
   }
-  tr:hover {
-    background: var(--bg-hover);
-  }
-
-  /* List items */
-  .list-items {
-    border: 1px solid var(--border-primary);
+  .rename { flex: 1; }
+  .actions { display: flex; gap: 2px; }
+  .meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    max-height: 400px;
-    overflow-y: auto;
+    background: var(--bg-panel);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
   }
-  .list-item {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-md);
-    padding: var(--gap-xs) var(--gap-md);
-    border-bottom: 1px solid var(--border-primary);
-    font-size: 12px;
-  }
-  .list-item:last-child {
-    border-bottom: none;
-  }
-  .list-item:hover {
-    background: var(--bg-hover);
-  }
-  .item-index {
-    color: var(--text-muted);
-    font-size: 10px;
-    min-width: 30px;
-    font-family: var(--font-mono);
-  }
-  .cell-item-text {
-    flex: 1;
-    min-width: 0;
-  }
-  .item-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    opacity: 0.7;
-    transition: opacity var(--transition-fast);
-  }
-  .list-item:hover .item-actions {
-    opacity: 1;
-  }
+  .chip.clickable { cursor: pointer; }
+  .chip.clickable:hover { border-color: var(--border-strong); color: var(--text-primary); }
+  .chip.expiring { color: var(--warning); }
+  .chip.warn { color: var(--warning); border-color: rgba(224, 164, 58, 0.3); }
+  .ttl-edit { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); }
+  .ttl-edit .input { width: 110px; }
 
-  .detail-load-more {
-    display: flex;
-    justify-content: center;
-    padding: 8px 0 0;
-  }
-
-  .add-row {
-    display: flex;
-    gap: var(--gap-sm);
-    margin-top: var(--gap-md);
-  }
-  .add-row .input {
-    flex: 1;
-  }
-
-  /* Confirm modal */
-  .confirm-overlay {
-    position: fixed; inset: 0;
-    background: rgba(0,0,0,0.5);
-    display: flex; align-items: center; justify-content: center;
-    z-index: 1000;
-  }
-  .confirm-modal {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-lg);
-    padding: var(--gap-lg);
-    min-width: 320px;
-    box-shadow: var(--shadow-lg);
-  }
-  .confirm-modal p { font-size: 13px; margin-bottom: var(--gap-md); }
-  .confirm-actions {
-    display: flex; gap: var(--gap-sm); justify-content: flex-end;
-  }
-
-  /* Result search bar & highlights */
-  .result-search-bar {
+  .toolbar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: var(--gap-md);
-    padding: 6px 10px;
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-  }
-  .result-search-input-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-    flex: 1;
-    min-width: 0;
-  }
-  .result-search-icon {
-    position: absolute;
-    left: 8px;
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    pointer-events: none;
-  }
-  .result-search-input {
-    width: 100%;
-    height: 28px;
-    padding-left: 28px;
-    padding-right: 28px;
-    font-size: 11px;
-    background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-  }
-  .result-search-input:focus {
-    border-color: var(--accent);
-    outline: none;
-  }
-  .clear-search-btn {
-    position: absolute;
-    right: 4px;
-    padding: 2px;
-    height: 20px;
-    width: 20px;
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 2px;
-  }
-  .clear-search-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-  .search-match-badge {
-    font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 10px;
-    background: rgba(0, 212, 255, 0.12);
-    color: #00d4ff;
-    border: 1px solid rgba(0, 212, 255, 0.25);
-    white-space: nowrap;
-    font-weight: 500;
+    gap: 6px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
-  .search-match-badge .no-match {
-    color: #f87171;
-    background: rgba(248, 113, 113, 0.12);
-    border-color: rgba(248, 113, 113, 0.25);
+  .spacer { flex: 1; }
+  .filter {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    width: min(320px, 50%);
+    padding: 0 4px 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    color: var(--text-muted);
   }
-  :global(.search-match) {
-    background: rgba(255, 204, 0, 0.35);
-    color: #fff;
-    padding: 1px 3px;
-    border-radius: 2px;
-    font-weight: 600;
-    text-shadow: 0 0 2px rgba(0,0,0,0.8);
-    border-bottom: 2px solid #ffcc00;
+  .filter:focus-within { border-color: var(--border-focus); }
+  .filter input { flex: 1; min-width: 0; border: none; outline: none; background: none; color: var(--text-primary); font-size: 12px; }
+  .filter input::placeholder { color: var(--text-faint); }
+  .matches { font-size: 10.5px; color: var(--accent-text); white-space: nowrap; }
+  .matches.none { color: var(--error); }
+  .icon-btn.tiny { width: 18px; height: 18px; }
+  .seg { display: flex; padding: 2px; gap: 1px; background: var(--bg-raised); border-radius: var(--radius-sm); }
+  .seg button {
+    border: none;
+    background: none;
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 1px 8px;
+    border-radius: 3px;
+    cursor: pointer;
   }
-  .no-matches-cell {
-    padding: var(--gap-lg) !important;
-    text-align: center;
-  }
-  .no-matches-content, .no-matches-box {
+  .seg button.on { background: var(--bg-active); color: var(--text-primary); }
+
+  .body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 12px 14px 16px;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: var(--gap-lg);
-    color: var(--text-muted);
+  }
+
+  .code {
+    flex: 1;
+    margin: 0;
+    padding: 12px 14px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    font-family: var(--font-mono);
     font-size: 12px;
-    background: var(--bg-primary);
-    border-radius: var(--radius-sm);
+    line-height: 1.6;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+    color: var(--text-primary);
+  }
+  .code.wrap { white-space: pre-wrap; word-break: break-all; }
+  .code :global(.j-key) { color: #8cb4ff; }
+  .code :global(.j-str) { color: #a5c98a; }
+  .code :global(.j-num) { color: #d9a86c; }
+  .code :global(.j-bool) { color: #c39ad8; }
+  .code :global(.j-null) { color: var(--text-muted); font-style: italic; }
+  .kd :global(mark) {
+    background: rgba(224, 164, 58, 0.3);
+    color: inherit;
+    border-radius: 2px;
+    box-shadow: 0 0 0 1px rgba(224, 164, 58, 0.5);
+  }
+
+  .editor { flex: 1; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .code-area {
+    flex: 1;
+    min-height: 200px;
+    padding: 12px 14px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-focus);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    resize: none;
+    outline: none;
+    tab-size: 2;
+  }
+  .editor-bar { display: flex; align-items: center; gap: 6px; }
+  .hint { font-size: 11px; color: var(--text-muted); margin-right: 4px; }
+
+  /* collection table */
+  .table {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    overflow: hidden;
+  }
+  .thead, .tr {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 0 8px 0 12px;
+  }
+  .thead {
+    height: 28px;
+    align-items: center;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    position: sticky;
+    top: 0;
+  }
+  .tr {
+    min-height: 30px;
+    border-bottom: 1px solid var(--border);
+    cursor: default;
+  }
+  .tr:last-of-type { border-bottom: none; }
+  .tr:hover { background: var(--bg-hover); }
+  .tr.open { background: var(--bg-raised); }
+  .tr.editing { padding-top: 4px; padding-bottom: 4px; align-items: flex-start; background: var(--bg-raised); }
+  .tr.editing textarea { resize: vertical; min-height: 26px; padding: 4px 8px; }
+
+  .c-a { width: 32%; min-width: 120px; flex-shrink: 0; }
+  .c-b { flex: 1; min-width: 0; }
+  .c-idx { width: 44px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .c-score { width: 120px; flex-shrink: 0; }
+  .c-act { display: flex; gap: 1px; flex-shrink: 0; align-self: center; visibility: hidden; }
+  .thead .c-act { width: 72px; }
+  .tr:hover .c-act, .tr.editing .c-act, .c-act:has(.armed) { visibility: visible; }
+  .cell {
+    padding: 6px 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cell.full { white-space: pre-wrap; word-break: break-all; margin: 0; }
+  .num { color: #d9a86c; }
+  .muted { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; padding: 7px 0; }
+  .icon-btn.ok:hover { color: var(--success); }
+  .icon-btn.armed { background: var(--error); color: #fff; }
+  .icon-btn.armed:hover { background: var(--error); color: #fff; }
+
+  .none { padding: 18px; text-align: center; color: var(--text-muted); font-size: 12px; }
+  .more { display: flex; justify-content: center; padding-top: 10px; }
+  .unsupported {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    font-size: 12px;
   }
 </style>

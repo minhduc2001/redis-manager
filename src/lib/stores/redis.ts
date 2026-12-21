@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import { get, writable, derived } from 'svelte/store';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type {
   ConnectionInfo,
@@ -10,6 +10,15 @@ import type {
   SavedConnection,
   SearchMode,
 } from '$lib/types';
+import { notifyError, notifySuccess, errorText } from './toast';
+
+const LS_CONNECTIONS = 'redis-manager-connections';
+const LS_ACTIVE_IDS = 'redis-manager-active-ids';
+const LS_LAST_ACTIVE = 'redis-manager-last-active';
+const LS_LEGACY_ACTIVE_NAMES = 'redis-manager-active-names';
+
+const WEB_MODE_MSG =
+  "Ứng dụng đang chạy trên trình duyệt (không có Rust backend). Hãy khởi động bằng 'npm run dev:app'.";
 
 export function isTauriEnvironment(): boolean {
   if (typeof window === 'undefined') return false;
@@ -17,21 +26,19 @@ export function isTauriEnvironment(): boolean {
 }
 
 export async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauriEnvironment()) {
-    throw new Error(
-      "Ứng dụng đang mở trên trình duyệt web thông thường (không có Rust backend). Vui lòng khởi động app bằng lệnh 'yarn tauri dev' trong terminal!"
-    );
-  }
+  if (!isTauriEnvironment()) throw new Error(WEB_MODE_MSG);
   return await invoke<T>(cmd, args);
 }
 
-// Connection state
-export const isConnected = writable(false);
+// ─── State ──────────────────────────────────────────────────────────────────
+
 export const connectionTabs = writable<ConnectionTab[]>([]);
 export const activeConnectionId = writable<string | null>(null);
+export const isConnected = derived(connectionTabs, (t) => t.length > 0);
 export const serverInfo = writable<ServerInfo | null>(null);
+/** Saved connection ids currently being connected (for row spinners). */
+export const connectingIds = writable<Set<string>>(new Set());
 
-// Keys state
 export const keys = writable<KeyEntry[]>([]);
 export const browseKeys = writable<KeyEntry[]>([]);
 export const browseCursor = writable<string>('0');
@@ -47,309 +54,377 @@ export const selectedKey = writable<string | null>(null);
 export const selectedKeys = writable<Set<string>>(new Set());
 export const keyDetail = writable<KeyDetail | null>(null);
 export const isLoadingDetail = writable(false);
-let activeSearchSeq = 0;
 
-// Error state
+/** Legacy error channel — the Toaster turns anything written here into a toast. */
 export const error = writable<string | null>(null);
 
-// Saved connections
-export const savedConnections = writable<SavedConnection[]>(loadSavedConnections());
+let activeSearchSeq = 0;
+let detailSeq = 0;
+let currentDetailLimit = 500;
+
+// ─── Saved connections ──────────────────────────────────────────────────────
 
 function loadSavedConnections(): SavedConnection[] {
   try {
-    const data = localStorage.getItem('redis-manager-connections');
-    return data ? JSON.parse(data) : [];
+    const data = localStorage.getItem(LS_CONNECTIONS);
+    const list: SavedConnection[] = data ? JSON.parse(data) : [];
+    return list.filter((c) => c && c.id && c.url);
   } catch {
     return [];
   }
 }
 
-export function saveConnection(conn: SavedConnection) {
-  savedConnections.update((list) => {
-    const idx = list.findIndex((c) => c.url === conn.url);
-    if (idx >= 0) {
-      list[idx] = { ...list[idx], name: conn.name, password: conn.password };
-    } else {
-      list.push(conn);
-    }
-    localStorage.setItem('redis-manager-connections', JSON.stringify(list));
-    return [...list];
-  });
-}
+export const savedConnections = writable<SavedConnection[]>(
+  typeof localStorage !== 'undefined' ? loadSavedConnections() : []
+);
 
-export function removeConnection(id: string) {
-  savedConnections.update((list) => {
-    const removed = list.find((c) => c.id === id);
-    const filtered = list.filter((c) => c.id !== id);
-    localStorage.setItem('redis-manager-connections', JSON.stringify(filtered));
-    if (removed) {
-      try {
-        const activeNames: string[] = JSON.parse(localStorage.getItem('redis-manager-active-names') || '[]');
-        const updated = activeNames.filter((n) => n !== removed.name);
-        localStorage.setItem('redis-manager-active-names', JSON.stringify(updated));
-      } catch {}
-    }
-    return filtered;
-  });
-}
-
-function generateId() {
-  return Date.now().toString(36) + Math.random().toString(36).substr(2);
-}
-
-// Actions
-export async function connectRedis(url: string, password?: string, name?: string) {
+function persistSaved(list: SavedConnection[]) {
   try {
-    if (!isTauriEnvironment()) {
-      const msg = "Ứng dụng đang mở trên trình duyệt web thuần (không có Rust backend). Vui lòng khởi động app bằng lệnh 'yarn tauri dev' trong terminal!";
-      error.set(msg);
-      throw new Error(msg);
-    }
-
-    let tabs: ConnectionTab[] = [];
-    const unsubTabs = connectionTabs.subscribe((v) => (tabs = v));
-    unsubTabs();
-
-    const existing = tabs.find((t) => t.url === url);
-    if (existing) {
-      await switchConnection(existing.id);
-      return { id: existing.id, name: existing.name, mode: existing.mode, url: existing.url };
-    }
-
-    isLoading.set(true);
-    error.set(null);
-    const id = generateId();
-    const connName = name || url.split(',')[0].split(':')[0] || 'Redis';
-    const info = await tauriInvoke<ConnectionInfo>('connect_redis', {
-      id,
-      name: connName,
-      url,
-      password: password || null,
-    });
-    isConnected.set(true);
-    activeConnectionId.set(info.id);
-    selectedTypeFilter.set('all');
-
-    // Run tab refresh, server info, and initial key scan concurrently in parallel
-    await Promise.all([
-      refreshConnectionTabs(),
-      tauriInvoke<ServerInfo>('get_server_info')
-        .then((sInfo) => serverInfo.set(sInfo))
-        .catch((e) => console.warn('Failed to get server info:', e)),
-      loadKeys('*', true),
-    ]);
-
-    // Save active connections list
-    saveActiveConnections();
-
-    return info;
-  } catch (e: any) {
-    error.set(e.toString());
-    throw e;
-  } finally {
-    isLoading.set(false);
-  }
-}
-
-function saveActiveConnections() {
-  try {
-    let tabs: ConnectionTab[] = [];
-    const unsub = connectionTabs.subscribe((v) => (tabs = v));
-    unsub();
-    const activeUrls = tabs.map((t) => t.name);
-    localStorage.setItem('redis-manager-active-names', JSON.stringify(activeUrls));
+    localStorage.setItem(LS_CONNECTIONS, JSON.stringify(list));
   } catch {}
 }
 
-export async function autoReconnectLast(): Promise<boolean> {
-  if (!isTauriEnvironment()) return false;
+export function generateId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
 
-  const savedConns: SavedConnection[] = loadSavedConnections();
-  const activeNames: string[] = (() => {
+export function getSaved(id: string): SavedConnection | undefined {
+  return get(savedConnections).find((c) => c.id === id);
+}
+
+/**
+ * Insert or update by id, with the password going to the OS keychain.
+ * `secret`: undefined = keep the stored one, '' = remove it, otherwise replace it.
+ */
+export async function saveConnectionWithSecret(conn: SavedConnection, secret?: string) {
+  // `undefined` (not delete) so the merge in saveConnection overwrites any legacy value.
+  const next: SavedConnection = { ...conn, password: undefined };
+  // A not-yet-migrated plain-text password must move to the keychain, not vanish.
+  const legacy = getSaved(conn.id)?.password;
+  if (secret === undefined && legacy) secret = legacy;
+  if (secret !== undefined) {
+    await tauriInvoke('secret_store', { id: conn.id, secret });
+    next.hasPassword = secret !== '';
+  }
+  saveConnection(next);
+}
+
+/** Insert or update non-secret fields by id. */
+export function saveConnection(conn: SavedConnection) {
+  savedConnections.update((list) => {
+    const idx = list.findIndex((c) => c.id === conn.id);
+    const next = idx >= 0 ? list.map((c, i) => (i === idx ? { ...c, ...conn } : c)) : [...list, conn];
+    persistSaved(next);
+    return next;
+  });
+  // Keep the backend's display name in sync for an open connection.
+  if (get(connectionTabs).some((t) => t.id === conn.id)) {
+    tauriInvoke('rename_connection', { id: conn.id, name: conn.name })
+      .then(refreshConnectionTabs)
+      .catch(() => {});
+  }
+}
+
+export async function removeConnection(id: string) {
+  if (get(connectionTabs).some((t) => t.id === id)) {
+    await disconnectRedis(id);
+  }
+  await tauriInvoke('secret_delete', { id }).catch((e) => notifyError(e));
+  savedConnections.update((list) => {
+    const next = list.filter((c) => c.id !== id);
+    persistSaved(next);
+    return next;
+  });
+}
+
+export async function duplicateConnection(id: string): Promise<SavedConnection | null> {
+  const src = getSaved(id);
+  if (!src) return null;
+  const copy: SavedConnection = { ...src, id: generateId(), name: `${src.name} (copy)`, lastUsedAt: undefined };
+  if (src.hasPassword) {
     try {
-      return JSON.parse(localStorage.getItem('redis-manager-active-names') || '[]');
-    } catch { return []; }
-  })();
-
-  if (activeNames.length === 0 || savedConns.length === 0) return false;
-
-  let anySuccess = false;
-  for (const name of activeNames) {
-    const conn = savedConns.find((c) => c.name === name);
-    if (!conn) continue;
-    try {
-      await connectRedis(conn.url, conn.password || undefined, conn.name);
-      anySuccess = true;
-    } catch {
-      // Skip failed connections silently
+      copy.hasPassword = await tauriInvoke<boolean>('secret_copy', { from: src.id, to: copy.id });
+    } catch (e) {
+      notifyError(e);
+      copy.hasPassword = false;
     }
   }
-  return anySuccess;
+  saveConnection(copy);
+  return copy;
+}
+
+/**
+ * One-time migration: move plain-text passwords from localStorage into the OS
+ * keychain. Entries that fail keep their password so nothing is lost.
+ */
+export async function migratePasswordsToKeychain() {
+  if (!isTauriEnvironment()) return;
+  const legacy = get(savedConnections).filter((c) => c.password !== undefined);
+  if (legacy.length === 0) return;
+  let failed = 0;
+  for (const c of legacy) {
+    try {
+      if (c.password) await tauriInvoke('secret_store', { id: c.id, secret: c.password });
+      const next: SavedConnection = { ...c, hasPassword: !!c.password };
+      delete next.password;
+      savedConnections.update((list) => list.map((x) => (x.id === c.id ? next : x)));
+    } catch {
+      failed++;
+    }
+  }
+  persistSaved(get(savedConnections));
+  if (failed) notifyError(`${failed} password(s) could not be moved to the system keychain and are still stored locally.`);
+}
+
+export function moveConnection(id: string, toIndex: number) {
+  savedConnections.update((list) => {
+    const from = list.findIndex((c) => c.id === id);
+    if (from < 0) return list;
+    const next = [...list];
+    const [item] = next.splice(from, 1);
+    next.splice(Math.max(0, Math.min(toIndex, next.length)), 0, item);
+    persistSaved(next);
+    return next;
+  });
+}
+
+function persistActiveIds() {
+  try {
+    localStorage.setItem(LS_ACTIVE_IDS, JSON.stringify(get(connectionTabs).map((t) => t.id)));
+    const active = get(activeConnectionId);
+    if (active) localStorage.setItem(LS_LAST_ACTIVE, active);
+  } catch {}
+}
+
+function setConnecting(id: string, on: boolean) {
+  connectingIds.update((s) => {
+    const n = new Set(s);
+    if (on) n.add(id);
+    else n.delete(id);
+    return n;
+  });
+}
+
+// ─── Connection lifecycle ───────────────────────────────────────────────────
+
+function resetKeyState() {
+  activeSearchSeq++;
+  detailSeq++;
+  keys.set([]);
+  browseKeys.set([]);
+  browseCursor.set('0');
+  browseHasMore.set(true);
+  scanCursor.set('0');
+  hasMore.set(true);
+  searchPattern.set('*');
+  selectedTypeFilter.set('all');
+  selectedKey.set(null);
+  selectedKeys.set(new Set());
+  keyDetail.set(null);
+  isSearching.set(false);
+}
+
+async function openBackend(conn: SavedConnection) {
+  return tauriInvoke<ConnectionInfo>('connect_redis', {
+    id: conn.id,
+    name: conn.name,
+    url: conn.url,
+    username: conn.username || null,
+    // Legacy entries may still carry a local password until migrated.
+    password: conn.password || null,
+    useSavedPassword: !!conn.hasPassword,
+  });
+}
+
+/** Connects a saved connection (or switches to it when already open). Throws on failure. */
+export async function connectSaved(conn: SavedConnection): Promise<void> {
+  if (!isTauriEnvironment()) throw new Error(WEB_MODE_MSG);
+  if (get(connectionTabs).some((t) => t.id === conn.id)) {
+    await switchConnection(conn.id);
+    return;
+  }
+  setConnecting(conn.id, true);
+  try {
+    await openBackend(conn);
+    saveConnection({ ...conn, lastUsedAt: Date.now() });
+    await activate(conn.id);
+  } finally {
+    setConnecting(conn.id, false);
+  }
+}
+
+/** Re-open an existing connection with new settings (after editing host/auth). */
+export async function reconnectSaved(conn: SavedConnection): Promise<void> {
+  setConnecting(conn.id, true);
+  try {
+    await openBackend(conn);
+    await activate(conn.id);
+  } finally {
+    setConnecting(conn.id, false);
+  }
+}
+
+async function activate(id: string) {
+  resetKeyState();
+  serverInfo.set(null);
+  activeConnectionId.set(id);
+  await tauriInvoke('set_active_connection', { id });
+  await Promise.all([refreshConnectionTabs(), refreshServerInfo(), loadKeys('*', true)]);
+  persistActiveIds();
+}
+
+export async function autoReconnectLast(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await migratePasswordsToKeychain();
+  const saved = get(savedConnections);
+  let ids: string[] = [];
+  try {
+    ids = JSON.parse(localStorage.getItem(LS_ACTIVE_IDS) || '[]');
+    if (ids.length === 0) {
+      // Migrate from the old name-based list.
+      const names: string[] = JSON.parse(localStorage.getItem(LS_LEGACY_ACTIVE_NAMES) || '[]');
+      ids = names.map((n) => saved.find((c) => c.name === n)?.id).filter(Boolean) as string[];
+      localStorage.removeItem(LS_LEGACY_ACTIVE_NAMES);
+    }
+  } catch {}
+  const conns = ids.map((id) => saved.find((c) => c.id === id)).filter(Boolean) as SavedConnection[];
+  if (conns.length === 0) return;
+
+  // Open every connection in parallel. Show the last-used one as soon as it is
+  // ready instead of waiting for slow / unreachable servers to time out.
+  conns.forEach((c) => setConnecting(c.id, true));
+  const pending = conns.map((c) => openBackend(c).finally(() => setConnecting(c.id, false)));
+  let activated = false;
+  const tryActivate = async (id: string) => {
+    if (activated) return;
+    activated = true;
+    try {
+      await activate(id);
+    } catch (e) {
+      notifyError(e);
+    }
+  };
+
+  const lastIdx = conns.findIndex((c) => c.id === localStorage.getItem(LS_LAST_ACTIVE));
+  if (lastIdx >= 0) {
+    try {
+      await pending[lastIdx];
+      await tryActivate(conns[lastIdx].id);
+    } catch {}
+  }
+
+  const results = await Promise.allSettled(pending);
+  const ok = conns.filter((_, i) => results[i].status === 'fulfilled');
+  const failed = conns.filter((_, i) => results[i].status === 'rejected');
+  if (failed.length) notifyError(`Could not reconnect: ${failed.map((c) => c.name).join(', ')}`);
+  if (ok.length && !activated) await tryActivate(ok[0].id);
+  await refreshConnectionTabs();
+  persistActiveIds();
 }
 
 export async function disconnectRedis(id?: string) {
+  const currentId = id ?? get(activeConnectionId);
+  if (!currentId) return;
+  const wasActive = get(activeConnectionId) === currentId;
   try {
-    let currentId = id;
-    if (!currentId) {
-      const unsub = activeConnectionId.subscribe((v) => (currentId = v || undefined));
-      unsub();
-    }
-    if (!currentId) return;
-
-    let activeId: string | null = null;
-    const unsubActive = activeConnectionId.subscribe((v) => (activeId = v));
-    unsubActive();
-
     await tauriInvoke('disconnect_redis', { id: currentId });
     await refreshConnectionTabs();
-    saveActiveConnections();
-
-    let tabs: ConnectionTab[] = [];
-    const unsub = connectionTabs.subscribe((v) => (tabs = v));
-    unsub();
-
+    const tabs = get(connectionTabs);
     if (tabs.length === 0) {
-      isConnected.set(false);
+      resetKeyState();
       activeConnectionId.set(null);
       serverInfo.set(null);
-      keys.set([]);
-      browseKeys.set([]);
-      browseCursor.set('0');
-      browseHasMore.set(true);
-      scanCursor.set('0');
-      hasMore.set(true);
-      selectedTypeFilter.set('all');
-      selectedKey.set(null);
-      selectedKeys.set(new Set());
-      keyDetail.set(null);
-      error.set(null);
-      localStorage.removeItem('redis-manager-active-names');
-    } else if (activeId === currentId) {
-      const newActive = tabs.find((t) => t.is_active) || tabs[0];
-      await switchConnection(newActive.id);
+    } else if (wasActive) {
+      await switchConnection(tabs[0].id);
     }
-  } catch (e: any) {
-    error.set(e.toString());
+    persistActiveIds();
+  } catch (e) {
+    notifyError(e);
   }
 }
 
 export async function switchConnection(id: string) {
+  if (id === get(activeConnectionId)) return;
   try {
     isLoading.set(true);
-    error.set(null);
-
-    keys.set([]);
-    browseKeys.set([]);
-    browseCursor.set('0');
-    browseHasMore.set(true);
-    scanCursor.set('0');
-    hasMore.set(true);
-    selectedTypeFilter.set('all');
-    selectedKey.set(null);
-    keyDetail.set(null);
-    selectedKeys.set(new Set());
-    serverInfo.set(null);
-
-    await tauriInvoke('set_active_connection', { id });
-    activeConnectionId.set(id);
-
-    // Run tab refresh, server info, and initial key scan concurrently in parallel
-    await Promise.all([
-      refreshConnectionTabs(),
-      tauriInvoke<ServerInfo>('get_server_info')
-        .then((sInfo) => serverInfo.set(sInfo))
-        .catch((e) => console.warn('Failed to get server info:', e)),
-      loadKeys('*', true),
-    ]);
-  } catch (e: any) {
-    error.set(e.toString());
+    await activate(id);
+  } catch (e) {
+    notifyError(e);
   } finally {
     isLoading.set(false);
   }
 }
 
-async function refreshConnectionTabs() {
+export async function refreshConnectionTabs() {
   if (!isTauriEnvironment()) return;
   try {
-    const tabs = await tauriInvoke<ConnectionTab[]>('get_connections');
-    connectionTabs.set(tabs);
+    connectionTabs.set(await tauriInvoke<ConnectionTab[]>('get_connections'));
   } catch (e) {
     console.warn('Failed to refresh connections:', e);
   }
 }
 
-export async function testConnection(url: string, password?: string): Promise<boolean> {
+export async function refreshServerInfo() {
+  const id = get(activeConnectionId);
+  if (!id) return;
   try {
-    error.set(null);
-    if (!isTauriEnvironment()) {
-      error.set("Ứng dụng đang mở trên trình duyệt web thuần (không có Rust backend). Vui lòng khởi động app bằng lệnh 'yarn tauri dev' trong terminal!");
-      return false;
-    }
-    return await tauriInvoke<boolean>('test_connection', {
-      url,
-      password: password || null,
-    });
-  } catch (e: any) {
-    error.set(e.toString());
-    return false;
+    const info = await tauriInvoke<ServerInfo>('get_server_info');
+    if (get(activeConnectionId) === id) serverInfo.set(info);
+  } catch (e) {
+    console.warn('Failed to get server info:', e);
   }
 }
 
+/**
+ * Returns PING latency in ms; throws with a readable message on failure.
+ * Without `password`, `savedId` makes the backend use the keychain password.
+ */
+export async function testConnection(url: string, username?: string, password?: string, savedId?: string): Promise<number> {
+  return await tauriInvoke<number>('test_connection', {
+    url,
+    username: username || null,
+    password: password || null,
+    savedId: password ? null : (savedId ?? null),
+  });
+}
+
+// ─── Keys ───────────────────────────────────────────────────────────────────
+
+const isBrowse = () => get(searchPattern) === '*' && get(selectedTypeFilter) === 'all';
+
+function mergeKeys(existing: KeyEntry[], incoming: KeyEntry[]): KeyEntry[] {
+  if (existing.length === 0) return incoming;
+  const names = new Set(existing.map((k) => k.name));
+  const fresh = incoming.filter((k) => !names.has(k.name));
+  return fresh.length ? existing.concat(fresh) : existing;
+}
+
 export async function loadKeys(pattern?: string, reset = false) {
+  const seq = reset ? ++activeSearchSeq : activeSearchSeq;
   try {
     isLoading.set(true);
-    error.set(null);
-
-    let currentCursor = '0';
-    if (!reset) {
-      const unsub = scanCursor.subscribe((v) => (currentCursor = v));
-      unsub();
-    }
-
-    if (pattern !== undefined) {
-      searchPattern.set(pattern);
-    }
-
-    let currentPattern = '*';
-    const unsub2 = searchPattern.subscribe((v) => (currentPattern = v));
-    unsub2();
-
-    let currentType = 'all';
-    const unsubType = selectedTypeFilter.subscribe((v) => (currentType = v));
-    unsubType();
+    if (pattern !== undefined) searchPattern.set(pattern);
+    const type = get(selectedTypeFilter);
 
     const result = await tauriInvoke<ScanResult>('scan_keys', {
-      pattern: currentPattern,
-      cursor: currentCursor,
+      pattern: get(searchPattern),
+      cursor: reset ? '0' : get(scanCursor),
       count: 1000,
-      keyType: currentType === 'all' ? null : currentType,
+      keyType: type === 'all' ? null : type,
     });
+    if (seq !== activeSearchSeq) return;
 
-    if (reset) {
-      keys.set(result.keys);
-      if (currentPattern === '*' && currentType === 'all') {
-        browseKeys.set(result.keys);
-        browseCursor.set(result.cursor);
-        browseHasMore.set(result.cursor !== '0');
-      }
-    } else {
-      keys.update((existing) => {
-        const existingNames = new Set(existing.map((k) => k.name));
-        const newKeys = result.keys.filter((k) => !existingNames.has(k.name));
-        const merged = [...existing, ...newKeys];
-        if (currentPattern === '*' && currentType === 'all') {
-          browseKeys.set(merged);
-          browseCursor.set(result.cursor);
-          browseHasMore.set(result.cursor !== '0');
-        }
-        return merged;
-      });
+    const merged = reset ? result.keys : mergeKeys(get(keys), result.keys);
+    keys.set(merged);
+    if (isBrowse()) {
+      browseKeys.set(merged);
+      browseCursor.set(result.cursor);
+      browseHasMore.set(result.cursor !== '0');
     }
-
     scanCursor.set(result.cursor);
     hasMore.set(result.cursor !== '0');
-  } catch (e: any) {
-    error.set(e.toString());
+  } catch (e) {
+    notifyError(e);
   } finally {
     isLoading.set(false);
   }
@@ -357,71 +432,53 @@ export async function loadKeys(pattern?: string, reset = false) {
 
 export function filterLocalKeys(query: string, mode: SearchMode, typeOverride?: string) {
   const trimmed = query.trim();
-  let currentType = typeOverride ?? 'all';
-  if (typeOverride === undefined) {
-    const unsubT = selectedTypeFilter.subscribe((v) => (currentType = v));
-    unsubT();
-  }
-
-  if (!trimmed && currentType === 'all') {
+  const type = typeOverride ?? get(selectedTypeFilter);
+  if (!trimmed && type === 'all') {
     clearSearch();
     return;
   }
+  const all = get(browseKeys);
+  if (all.length === 0) return;
 
-  let allBrowse: KeyEntry[] = [];
-  const unsub = browseKeys.subscribe((v) => (allBrowse = v));
-  unsub();
+  const q = trimmed.toLowerCase();
+  const hasGlob = /[*?[]/.test(trimmed);
+  const globRe = hasGlob ? globToRegExp(trimmed) : null;
 
-  if (allBrowse.length === 0) return;
+  keys.set(
+    all.filter((k) => {
+      if (type !== 'all' && k.key_type !== type) return false;
+      if (!trimmed) return true;
+      if (globRe) return globRe.test(k.name);
+      if (mode === 'exact') return k.name === trimmed;
+      if (mode === 'prefix') return k.name.toLowerCase().startsWith(q);
+      return k.name.toLowerCase().includes(q);
+    })
+  );
+}
 
-  const qLower = trimmed.toLowerCase();
-  let filtered = allBrowse;
-
-  if (currentType !== 'all') {
-    filtered = filtered.filter((k) => k.key_type === currentType);
+function globToRegExp(glob: string): RegExp {
+  let re = '';
+  for (const ch of glob) {
+    if (ch === '*') re += '.*';
+    else if (ch === '?') re += '.';
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-
-  if (trimmed) {
-    if (mode === 'exact') {
-      filtered = filtered.filter((k) => k.name === trimmed);
-    } else if (mode === 'prefix') {
-      filtered = filtered.filter((k) => k.name.toLowerCase().startsWith(qLower));
-    } else {
-      // Contains
-      filtered = filtered.filter((k) => k.name.toLowerCase().includes(qLower));
-    }
-  }
-
-  keys.set(filtered);
+  return new RegExp(`^${re}$`, 'i');
 }
 
 export function clearSearch() {
   activeSearchSeq++;
   isSearching.set(false);
+  const type = get(selectedTypeFilter);
+  const bKeys = get(browseKeys);
 
-  let currentType = 'all';
-  const unsubT = selectedTypeFilter.subscribe((v) => (currentType = v));
-  unsubT();
-
-  let bKeys: KeyEntry[] = [];
-  const unsubKeys = browseKeys.subscribe((v) => (bKeys = v));
-  unsubKeys();
-
-  if (bKeys.length > 0 && currentType === 'all') {
+  if (bKeys.length > 0 && type === 'all') {
+    searchPattern.set('*');
     keys.set(bKeys);
-    let bCur = '0';
-    const unsubCur = browseCursor.subscribe((v) => (bCur = v));
-    unsubCur();
-    scanCursor.set(bCur);
-
-    let bMore = false;
-    const unsubMore = browseHasMore.subscribe((v) => (bMore = v));
-    unsubMore();
-    hasMore.set(bMore);
-    searchPattern.set('*');
-  } else if (bKeys.length > 0 && currentType !== 'all') {
-    keys.set(bKeys.filter((k) => k.key_type === currentType));
-    searchPattern.set('*');
+    scanCursor.set(get(browseCursor));
+    hasMore.set(get(browseHasMore));
+  } else if (bKeys.length > 0) {
+    keys.set(bKeys.filter((k) => k.key_type === type));
     searchKeys('*', 'contains');
   } else {
     loadKeys('*', true);
@@ -430,146 +487,158 @@ export function clearSearch() {
 
 export async function searchKeys(pattern: string, mode: SearchMode) {
   const seq = ++activeSearchSeq;
+  const type = get(selectedTypeFilter);
+  const trimmed = pattern.trim();
+  if (!trimmed && type === 'all') {
+    clearSearch();
+    return;
+  }
+
+  let pat: string;
+  if (!trimmed || trimmed === '*') pat = '*';
+  else if (/[*?[]/.test(trimmed)) pat = trimmed;
+  else if (mode === 'exact') pat = trimmed;
+  else if (mode === 'prefix') pat = `${escapeGlob(trimmed)}*`;
+  else pat = `*${escapeGlob(trimmed)}*`;
+
+  searchPattern.set(pat);
+  searchMode.set(mode);
+
+  await runSearch(seq, pat, type, '0');
+}
+
+/** "Load more" for a filtered view: resume the auto-continuing search from the cursor. */
+export async function continueSearch() {
+  if (get(isSearching) || get(scanCursor) === '0') return;
+  await runSearch(++activeSearchSeq, get(searchPattern), get(selectedTypeFilter), get(scanCursor));
+}
+
+// Keep scanning (each request is time-boxed on the server, so Redis stays
+// responsive between rounds) until enough matches are found, the whole
+// keyspace has been covered, or the user stops / starts another search.
+async function runSearch(seq: number, pat: string, type: string, startCursor: string) {
+  const started = Date.now();
+  let cursor = startCursor;
+  let found = 0;
   try {
     isSearching.set(true);
-    error.set(null);
-
-    let currentType = 'all';
-    const unsubT = selectedTypeFilter.subscribe((v) => (currentType = v));
-    unsubT();
-
-    const trimmed = pattern.trim();
-    if (!trimmed && currentType === 'all') {
-      clearSearch();
-      return;
+    searchProgress.set({ found: 0, rounds: 0, startedAt: started });
+    for (let round = 1; ; round++) {
+      const result = await tauriInvoke<ScanResult>('scan_keys', {
+        pattern: pat,
+        cursor,
+        count: 1000,
+        keyType: type === 'all' ? null : type,
+      });
+      if (seq !== activeSearchSeq) return;
+      found += result.keys.length;
+      keys.update((existing) => mergeKeys(existing, result.keys));
+      cursor = result.cursor;
+      scanCursor.set(cursor);
+      hasMore.set(cursor !== '0');
+      searchProgress.set({ found, rounds: round, startedAt: started });
+      if (cursor === '0' || found >= SEARCH_TARGET) break;
     }
-
-    let searchPat: string;
-    if (!trimmed || trimmed === '*') {
-      searchPat = '*';
-    } else if (trimmed.includes('*') || trimmed.includes('?')) {
-      searchPat = trimmed;
-    } else if (mode === 'exact') {
-      searchPat = trimmed;
-    } else if (mode === 'prefix') {
-      searchPat = `${trimmed}*`;
-    } else {
-      // Contains
-      searchPat = `*${trimmed}*`;
-    }
-
-    searchPattern.set(searchPat);
-    searchMode.set(mode);
-
-    // If exact mode without wildcards, attempt direct lookup first for instant result
-    if (mode === 'exact' && trimmed && !trimmed.includes('*') && !trimmed.includes('?')) {
-      try {
-        const detail = await tauriInvoke<KeyDetail>('get_key_detail', { key: trimmed });
-        if (seq !== activeSearchSeq) return;
-        if (currentType === 'all' || detail.key_type === currentType) {
-          keys.set([{ name: detail.key, key_type: detail.key_type }]);
-        } else {
-          keys.set([]);
-        }
-        scanCursor.set('0');
-        hasMore.set(false);
-        return;
-      } catch {
-        // Direct key lookup did not find it; fall through to server scan!
-      }
-    }
-
-    // Start scan from cursor '0' with target count 1000
-    const result = await tauriInvoke<ScanResult>('scan_keys', {
-      pattern: searchPat,
-      cursor: '0',
-      count: 1000,
-      keyType: currentType === 'all' ? null : currentType,
-    });
-
-    if (seq !== activeSearchSeq) return;
-
-    // Merge server results with existing keys to prevent visual flicker
-    keys.update((existing) => {
-      const existingNames = new Set(existing.map((k) => k.name));
-      const newKeys = result.keys.filter((k) => !existingNames.has(k.name));
-      return [...existing, ...newKeys];
-    });
-
-    scanCursor.set(result.cursor);
-    hasMore.set(result.cursor !== '0');
-  } catch (e: any) {
-    if (seq === activeSearchSeq) {
-      error.set(e.toString());
-    }
+  } catch (e) {
+    if (seq === activeSearchSeq) notifyError(e);
   } finally {
     if (seq === activeSearchSeq) {
       isSearching.set(false);
+      searchProgress.set(null);
     }
   }
 }
 
-export async function filterByFolder(prefix: string) {
-  const delimiter = prefix.includes('.') && !prefix.includes(':') ? '.' : ':';
-  const query = prefix.endsWith(':') || prefix.endsWith('.') ? prefix : `${prefix}${delimiter}`;
+/** Matches to collect before an auto-continuing search pauses ("Load more" continues). */
+const SEARCH_TARGET = 500;
+
+export const searchProgress = writable<{ found: number; rounds: number; startedAt: number } | null>(null);
+
+/** Stop an auto-continuing search; results so far stay, "Load more" resumes from the cursor. */
+export function stopSearch() {
+  if (!get(isSearching)) return;
+  activeSearchSeq++;
+  isSearching.set(false);
+  searchProgress.set(null);
+}
+
+function escapeGlob(s: string) {
+  return s.replace(/([\\[\]*?])/g, '\\$1');
+}
+
+export async function filterByFolder(prefix: string, delimiter = ':') {
+  const query = prefix.endsWith(delimiter) ? prefix : `${prefix}${delimiter}`;
   searchMode.set('prefix');
   filterLocalKeys(query, 'prefix');
   await searchKeys(query, 'prefix');
 }
 
-export async function loadKeyDetail(key: string) {
+// ─── Key detail & mutations ─────────────────────────────────────────────────
+
+export async function loadKeyDetail(key: string, limit?: number) {
+  const seq = ++detailSeq;
+  if (limit !== undefined) currentDetailLimit = limit;
+  else if (get(selectedKey) !== key) currentDetailLimit = 500;
+  selectedKey.set(key);
+  // Only show the spinner if loading takes noticeable time (avoids flicker).
+  const spinner = setTimeout(() => seq === detailSeq && isLoadingDetail.set(true), 120);
   try {
-    isLoadingDetail.set(true);
-    error.set(null);
-    selectedKey.set(key);
-    const detail = await tauriInvoke<KeyDetail>('get_key_detail', { key });
+    const detail = await tauriInvoke<KeyDetail>('get_key_detail', { key, limit: currentDetailLimit });
+    if (seq !== detailSeq) return;
     keyDetail.set(detail);
-  } catch (e: any) {
-    error.set(e.toString());
+  } catch (e) {
+    if (seq !== detailSeq) return;
+    keyDetail.set(null);
+    const msg = errorText(e);
+    notifyError(msg);
+    if (msg.includes('does not exist')) dropKeysLocally([key]);
   } finally {
-    isLoadingDetail.set(false);
+    clearTimeout(spinner);
+    if (seq === detailSeq) isLoadingDetail.set(false);
   }
 }
 
-export async function createKey(key: string, keyType: string, value: string, ttl?: number) {
-  try {
-    error.set(null);
-    await tauriInvoke('create_key', { key, keyType, value, ttl: ttl ?? null });
-    // Reload keys and select newly created key
-    await loadKeys('*', true);
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-    throw e;
+function dropKeysLocally(names: string[]) {
+  const set = new Set(names);
+  keys.update((l) => l.filter((k) => !set.has(k.name)));
+  browseKeys.update((l) => l.filter((k) => !set.has(k.name)));
+  selectedKeys.update((s) => {
+    if (![...names].some((n) => s.has(n))) return s;
+    const n = new Set(s);
+    names.forEach((k) => n.delete(k));
+    return n;
+  });
+  const sel = get(selectedKey);
+  if (sel && set.has(sel)) {
+    selectedKey.set(null);
+    keyDetail.set(null);
   }
+}
+
+function addKeyLocally(entry: KeyEntry) {
+  keys.update((l) => (l.some((k) => k.name === entry.name) ? l : [entry, ...l]));
+  browseKeys.update((l) => (l.some((k) => k.name === entry.name) ? l : [entry, ...l]));
+}
+
+export async function createKey(key: string, keyType: string, value: string, ttl?: number) {
+  await tauriInvoke('create_key', { key, keyType, value, ttl: ttl ?? null });
+  addKeyLocally({ name: key, key_type: keyType });
+  notifySuccess(`Created ${key}`);
+  await loadKeyDetail(key);
 }
 
 export async function deleteSelectedKeys(keysToDelete: string[]) {
   try {
-    error.set(null);
-    await tauriInvoke<number>('delete_keys', { keys: keysToDelete });
-    keys.update((list) => list.filter((k) => !keysToDelete.includes(k.name)));
-    browseKeys.update((list) => list.filter((k) => !keysToDelete.includes(k.name)));
-    selectedKeys.set(new Set());
-
-    let currentSelected: string | null = null;
-    const unsub = selectedKey.subscribe((v) => (currentSelected = v));
-    unsub();
-
-    if (currentSelected && keysToDelete.includes(currentSelected)) {
-      selectedKey.set(null);
-      keyDetail.set(null);
-    }
-  } catch (e: any) {
-    error.set(e.toString());
+    const n = await tauriInvoke<number>('delete_keys', { keys: keysToDelete });
+    dropKeysLocally(keysToDelete);
+    notifySuccess(`Deleted ${n} key${n === 1 ? '' : 's'}`);
+  } catch (e) {
+    notifyError(e);
   }
 }
 
 export function selectAllKeys() {
-  let list: KeyEntry[] = [];
-  const unsub = keys.subscribe((v) => (list = v));
-  unsub();
-  selectedKeys.set(new Set(list.map((k) => k.name)));
+  selectedKeys.set(new Set(get(keys).map((k) => k.name)));
 }
 
 export function deselectAllKeys() {
@@ -577,19 +646,8 @@ export function deselectAllKeys() {
 }
 
 export function invertSelection() {
-  let list: KeyEntry[] = [];
-  const unsub = keys.subscribe((v) => (list = v));
-  unsub();
-
-  selectedKeys.update((curr) => {
-    const next = new Set<string>();
-    for (const k of list) {
-      if (!curr.has(k.name)) {
-        next.add(k.name);
-      }
-    }
-    return next;
-  });
+  const curr = get(selectedKeys);
+  selectedKeys.set(new Set(get(keys).filter((k) => !curr.has(k.name)).map((k) => k.name)));
 }
 
 export function selectKeys(names: string[]) {
@@ -608,119 +666,69 @@ export function deselectKeys(names: string[]) {
   });
 }
 
-export async function updateKeyValue(key: string, value: string, ttl?: number) {
+/** Runs a mutation, reloads the open key, reports errors. Returns success. */
+async function mutate(key: string, cmd: string, args: Record<string, unknown>, okMsg?: string): Promise<boolean> {
   try {
-    error.set(null);
-    await tauriInvoke('set_key_value', { key, value, ttl: ttl ?? null });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
+    await tauriInvoke(cmd, { key, ...args });
+    if (okMsg) notifySuccess(okMsg);
+    if (get(selectedKey) === key) await loadKeyDetail(key, currentDetailLimit);
+    return true;
+  } catch (e) {
+    notifyError(e);
+    return false;
   }
 }
 
-export async function updateHashField(key: string, field: string, value: string) {
+export const updateKeyValue = (key: string, value: string, ttl?: number) =>
+  mutate(key, 'set_key_value', { value, ttl: ttl ?? null }, 'Saved');
+export const updateHashField = (key: string, field: string, value: string) =>
+  mutate(key, 'set_hash_field', { field, value });
+export const renameHashField = (key: string, oldField: string, newField: string, value: string) =>
+  mutate(key, 'rename_hash_field', { oldField, newField, value });
+export const removeHashField = (key: string, field: string) => mutate(key, 'delete_hash_field', { field });
+export const updateKeyTtl = (key: string, ttl: number) =>
+  mutate(key, 'set_key_ttl', { ttl }, ttl < 0 ? 'Expiry removed' : `TTL set to ${ttl}s`);
+export const addListItem = (key: string, value: string) => mutate(key, 'add_list_item', { value });
+export const setListItem = (key: string, index: number, value: string) =>
+  mutate(key, 'set_list_item', { index, value });
+export const addSetMember = (key: string, value: string) => mutate(key, 'add_set_member', { value });
+export const deleteSetMember = (key: string, member: string) => mutate(key, 'delete_set_member', { member });
+export const addZSetMember = (key: string, score: number, member: string) =>
+  mutate(key, 'add_zset_member', { score, member });
+export const deleteZSetMember = (key: string, member: string) => mutate(key, 'delete_zset_member', { member });
+
+export const deleteListItem = (key: string, value: string, count?: number) =>
+  mutate(key, 'delete_list_item', { value, count: count ?? 1 });
+
+/** Delete the element at a specific index (LREM by value would hit the first duplicate). */
+export async function deleteListIndex(key: string, index: number) {
+  const tomb = `__redis_manager_tombstone_${generateId()}`;
   try {
-    error.set(null);
-    await tauriInvoke('set_hash_field', { key, field, value });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
+    await tauriInvoke('set_list_item', { key, index, value: tomb });
+    await tauriInvoke('delete_list_item', { key, value: tomb, count: 1 });
+  } catch (e) {
+    notifyError(e);
   }
+  if (get(selectedKey) === key) await loadKeyDetail(key, currentDetailLimit);
 }
 
-export async function removeHashField(key: string, field: string) {
+export async function renameRedisKey(oldKey: string, newKey: string): Promise<boolean> {
   try {
-    error.set(null);
-    await tauriInvoke('delete_hash_field', { key, field });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function updateKeyTtl(key: string, ttl: number) {
-  try {
-    error.set(null);
-    await tauriInvoke('set_key_ttl', { key, ttl });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function renameRedisKey(oldKey: string, newKey: string) {
-  try {
-    error.set(null);
     await tauriInvoke('rename_key', { oldKey, newKey });
-    keys.update((list) =>
-      list.map((k) => (k.name === oldKey ? { ...k, name: newKey } : k))
-    );
-    browseKeys.update((list) =>
-      list.map((k) => (k.name === oldKey ? { ...k, name: newKey } : k))
-    );
-    selectedKey.set(newKey);
+    const rename = (l: KeyEntry[]) => l.map((k) => (k.name === oldKey ? { ...k, name: newKey } : k));
+    keys.update(rename);
+    browseKeys.update(rename);
+    selectedKeys.update((s) => {
+      if (!s.has(oldKey)) return s;
+      const n = new Set(s);
+      n.delete(oldKey);
+      n.add(newKey);
+      return n;
+    });
     await loadKeyDetail(newKey);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function addListItem(key: string, value: string) {
-  try {
-    error.set(null);
-    await tauriInvoke('add_list_item', { key, value });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function addSetMember(key: string, value: string) {
-  try {
-    error.set(null);
-    await tauriInvoke('add_set_member', { key, value });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function deleteListItem(key: string, value: string, count?: number) {
-  try {
-    error.set(null);
-    await tauriInvoke('delete_list_item', { key, value, count: count ?? 1 });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function deleteSetMember(key: string, member: string) {
-  try {
-    error.set(null);
-    await tauriInvoke('delete_set_member', { key, member });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function addZSetMember(key: string, score: number, member: string) {
-  try {
-    error.set(null);
-    await tauriInvoke('add_zset_member', { key, score, member });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
-  }
-}
-
-export async function deleteZSetMember(key: string, member: string) {
-  try {
-    error.set(null);
-    await tauriInvoke('delete_zset_member', { key, member });
-    await loadKeyDetail(key);
-  } catch (e: any) {
-    error.set(e.toString());
+    return true;
+  } catch (e) {
+    notifyError(e);
+    return false;
   }
 }

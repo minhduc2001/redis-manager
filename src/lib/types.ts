@@ -20,6 +20,9 @@ export interface ServerInfo {
   used_memory_human: string;
   total_keys: string;
   uptime_in_seconds: string;
+  nodes: number;
+  ops_per_sec: string;
+  role: string;
 }
 
 export interface KeyEntry {
@@ -58,11 +61,21 @@ export interface KeyDetail {
   ttl: number;
   value: KeyValueData;
   size: number;
+  /** Only part of the value was loaded (large string / collection). */
+  truncated: boolean;
 }
+
+export type ConnColor = 'none' | 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
 
 export interface SavedConnection {
   id: string;
   name: string;
   url: string;
-  password: string;
+  username?: string;
+  /** True when a password is stored in the OS keychain for this connection. */
+  hasPassword?: boolean;
+  /** Legacy plain-text password (pre-keychain). Migrated away on startup; never written anymore. */
+  password?: string;
+  color?: ConnColor;
+  lastUsedAt?: number;
 }

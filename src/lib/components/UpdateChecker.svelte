@@ -86,8 +86,7 @@
       {#if downloading}
         <div class="update-progress">
           <div class="progress-info">
-            <span class="update-icon">⬇️</span>
-            <span>Downloading v{updateVersion}...</span>
+            <span>Downloading v{updateVersion}…</span>
             {#if downloadTotal > 0}
               <span class="progress-pct">{progressPercent}%</span>
             {/if}
@@ -98,9 +97,8 @@
         </div>
       {:else}
         <div class="update-info">
-          <span class="update-icon">🚀</span>
           <span class="update-text">
-            <strong>v{updateVersion}</strong> is available!
+            Version <strong>{updateVersion}</strong> is available
             {#if updateNotes}
               <span class="update-notes">{updateNotes}</span>
             {/if}
@@ -108,7 +106,7 @@
         </div>
         <div class="update-actions">
           <button class="btn btn-sm btn-primary update-btn" on:click={startUpdate}>
-            ⬆ Update Now
+            Update &amp; restart
           </button>
           <button class="btn btn-sm dismiss-btn" on:click={dismiss}>
             Later
@@ -122,15 +120,16 @@
 <style>
   .update-banner {
     position: fixed;
-    bottom: 16px;
-    right: 16px;
+    bottom: 34px;
+    left: 14px;
     z-index: 9999;
-    max-width: 380px;
+    max-width: 340px;
     width: 100%;
     background: var(--bg-secondary);
-    border: 1px solid var(--border-accent);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-lg), 0 0 20px rgba(0, 212, 255, 0.1);
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
     overflow: hidden;
   }
 
@@ -144,18 +143,13 @@
     gap: var(--gap-sm);
     margin-bottom: var(--gap-md);
   }
-  .update-icon {
-    font-size: 16px;
-    flex-shrink: 0;
-    line-height: 1;
-  }
   .update-text {
     font-size: 12px;
     color: var(--text-primary);
     line-height: 1.5;
   }
   .update-text strong {
-    color: var(--accent);
+    color: var(--text-primary);
   }
   .update-notes {
     display: block;
@@ -212,7 +206,7 @@
   }
   .progress-fill {
     height: 100%;
-    background: linear-gradient(90deg, var(--accent), #a78bfa);
+    background: var(--accent);
     border-radius: 2px;
     transition: width 0.3s ease;
   }

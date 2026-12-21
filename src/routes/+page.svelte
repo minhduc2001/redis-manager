@@ -2,288 +2,233 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { isConnected, autoReconnectLast } from '$lib/stores/redis';
-  import ConnectionForm from '$lib/components/ConnectionForm.svelte';
+  import ConnectionManager from '$lib/components/ConnectionManager.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import KeyBrowser from '$lib/components/KeyBrowser.svelte';
   import KeyDetail from '$lib/components/KeyDetail.svelte';
   import Console from '$lib/components/Console.svelte';
+  import StatusBar from '$lib/components/StatusBar.svelte';
   import UpdateChecker from '$lib/components/UpdateChecker.svelte';
+  import Toaster from '$lib/components/Toaster.svelte';
+  import Modal from '$lib/components/Modal.svelte';
   import Icons from '$lib/components/Icons.svelte';
 
-  let showAddConnection = false;
+  const WIDTHS_KEY = 'redis-manager-panel-widths';
+  const MIN_SIDEBAR = 180;
+  const MAX_SIDEBAR = 400;
+  const MIN_KEYS = 280;
+  const MAX_KEYS = 720;
+
+  let booting = true;
   let rightPanel: 'detail' | 'console' = 'detail';
+  let consoleMounted = false;
+  let managerId: string | null = null;
+  let manager: ConnectionManager;
+  let keyBrowser: KeyBrowser;
 
-  // Resizable panel widths
-  let sidebarWidth = 220;
-  let keyBrowserWidth = 320;
+  let sidebarWidth = 230;
+  let keyBrowserWidth = 360;
   let containerEl: HTMLDivElement;
-  let isDragging: 'sidebar' | 'keybrowser' | null = null;
+  let dragging: 'sidebar' | 'keys' | null = null;
 
-  const MIN_SIDEBAR = 160;
-  const MAX_SIDEBAR = 360;
-  const MIN_KEYBROWSER = 240;
-  const MAX_KEYBROWSER = 600;
+  $: if (rightPanel === 'console') consoleMounted = true;
 
-  onMount(() => {
-    autoReconnectLast();
-
-    // Load saved widths
+  onMount(async () => {
     try {
-      const saved = localStorage.getItem('redis-manager-panel-widths');
-      if (saved) {
-        const { sidebar, keybrowser } = JSON.parse(saved);
-        if (sidebar) sidebarWidth = Math.max(MIN_SIDEBAR, Math.min(MAX_SIDEBAR, sidebar));
-        if (keybrowser) keyBrowserWidth = Math.max(MIN_KEYBROWSER, Math.min(MAX_KEYBROWSER, keybrowser));
-      }
+      const saved = JSON.parse(localStorage.getItem(WIDTHS_KEY) || 'null');
+      if (saved?.sidebar) sidebarWidth = clamp(saved.sidebar, MIN_SIDEBAR, MAX_SIDEBAR);
+      if (saved?.keybrowser) keyBrowserWidth = clamp(saved.keybrowser, MIN_KEYS, MAX_KEYS);
     } catch {}
+    try {
+      await autoReconnectLast();
+    } finally {
+      booting = false;
+    }
   });
 
-  function saveWidths() {
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+  function startDrag(panel: 'sidebar' | 'keys') {
+    dragging = panel;
+    document.body.style.cursor = 'col-resize';
+    window.addEventListener('mousemove', onDrag);
+    window.addEventListener('mouseup', stopDrag);
+  }
+  function onDrag(e: MouseEvent) {
+    if (!dragging || !containerEl) return;
+    const x = e.clientX - containerEl.getBoundingClientRect().left;
+    if (dragging === 'sidebar') sidebarWidth = clamp(x, MIN_SIDEBAR, MAX_SIDEBAR);
+    else keyBrowserWidth = clamp(x - sidebarWidth, MIN_KEYS, MAX_KEYS);
+  }
+  function stopDrag() {
+    dragging = null;
+    document.body.style.cursor = '';
+    window.removeEventListener('mousemove', onDrag);
+    window.removeEventListener('mouseup', stopDrag);
     try {
-      localStorage.setItem('redis-manager-panel-widths', JSON.stringify({
-        sidebar: sidebarWidth,
-        keybrowser: keyBrowserWidth,
-      }));
+      localStorage.setItem(WIDTHS_KEY, JSON.stringify({ sidebar: sidebarWidth, keybrowser: keyBrowserWidth }));
     } catch {}
   }
 
-  function handleMouseDown(panel: 'sidebar' | 'keybrowser') {
-    isDragging = panel;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-  }
-
-  function handleMouseMove(e: MouseEvent) {
-    if (!isDragging || !containerEl) return;
-    const containerRect = containerEl.getBoundingClientRect();
-    const x = e.clientX - containerRect.left;
-
-    if (isDragging === 'sidebar') {
-      sidebarWidth = Math.max(MIN_SIDEBAR, Math.min(MAX_SIDEBAR, x));
-    } else if (isDragging === 'keybrowser') {
-      const newWidth = x - sidebarWidth;
-      keyBrowserWidth = Math.max(MIN_KEYBROWSER, Math.min(MAX_KEYBROWSER, newWidth));
+  function onGlobalKey(e: KeyboardEvent) {
+    const mod = e.ctrlKey || e.metaKey;
+    // Never let the webview reload and drop every connection.
+    if (e.key === 'F5' || (mod && e.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      if ($isConnected && !document.querySelector('[aria-modal="true"]')) keyBrowser?.refresh();
+      return;
     }
-  }
-
-  function handleMouseUp() {
-    isDragging = null;
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-    window.removeEventListener('mousemove', handleMouseMove);
-    window.removeEventListener('mouseup', handleMouseUp);
-    saveWidths();
-  }
-
-  function handleAddConnection() {
-    showAddConnection = true;
-  }
-
-  function handleConnected() {
-    showAddConnection = false;
+    if (!$isConnected || document.querySelector('[aria-modal="true"]')) return;
+    if (mod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      keyBrowser?.focusSearch();
+    } else if (mod && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      keyBrowser?.openCreate();
+    } else if (mod && e.key === '`') {
+      e.preventDefault();
+      rightPanel = rightPanel === 'console' ? 'detail' : 'console';
+    }
   }
 </script>
 
+<svelte:window on:keydown={onGlobalKey} />
+
 <UpdateChecker />
+<Toaster />
 
-<div class="app">
-  {#if !$isConnected}
-    <ConnectionForm onConnected={handleConnected} />
-  {:else}
+{#if !$isConnected}
+  <div class="welcome">
+    {#if booting}
+      <div class="booting">
+        <span class="animate-spin"><Icons name="refresh" size={16} /></span>
+        Restoring connections…
+      </div>
+    {:else}
+      <ConnectionManager variant="page" />
+    {/if}
+  </div>
+{:else}
+  <div class="app">
     <div
-      class="main-layout"
+      class="layout"
+      class:dragging
       bind:this={containerEl}
-      style="grid-template-columns: {sidebarWidth}px 4px {keyBrowserWidth}px 4px 1fr"
+      style="grid-template-columns: {sidebarWidth}px 1px {keyBrowserWidth}px 1px minmax(0, 1fr)"
     >
-      <aside class="panel-sidebar">
-        <Sidebar onAddConnection={handleAddConnection} />
-      </aside>
+      <aside class="pane"><Sidebar onManage={(id) => (managerId = id)} /></aside>
 
-      <!-- Sidebar Resize Handle -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="resize-handle"
-        class:active={isDragging === 'sidebar'}
-        on:mousedown={() => handleMouseDown('sidebar')}
-      >
-        <div class="resize-line"></div>
-      </div>
+      <div class="handle" class:active={dragging === 'sidebar'} on:mousedown|preventDefault={() => startDrag('sidebar')}></div>
 
-      <section class="panel-keys">
-        <KeyBrowser />
-      </section>
+      <section class="pane"><KeyBrowser bind:this={keyBrowser} /></section>
 
-      <!-- Key Browser Resize Handle -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="resize-handle"
-        class:active={isDragging === 'keybrowser'}
-        on:mousedown={() => handleMouseDown('keybrowser')}
-      >
-        <div class="resize-line"></div>
-      </div>
+      <div class="handle" class:active={dragging === 'keys'} on:mousedown|preventDefault={() => startDrag('keys')}></div>
 
-      <section class="panel-right">
-        <div class="panel-tabs">
-          <button class="panel-tab" class:active={rightPanel === 'detail'} on:click={() => rightPanel = 'detail'}>
-            <span class="tab-inner">
-              <Icons name="key" size={13} />
-              <span>Key Detail</span>
-            </span>
+      <section class="pane right">
+        <div class="tabs" role="tablist">
+          <button class="tab" class:on={rightPanel === 'detail'} on:click={() => (rightPanel = 'detail')} role="tab" aria-selected={rightPanel === 'detail'}>
+            <Icons name="key" size={12} /> Value
           </button>
-          <button class="panel-tab" class:active={rightPanel === 'console'} on:click={() => rightPanel = 'console'}>
-            <span class="tab-inner">
-              <Icons name="terminal" size={13} />
-              <span>CLI Console</span>
-            </span>
+          <button class="tab" class:on={rightPanel === 'console'} on:click={() => (rightPanel = 'console')} role="tab" aria-selected={rightPanel === 'console'} title="Ctrl+`">
+            <Icons name="terminal" size={12} /> CLI
           </button>
         </div>
-        <div class="panel-content">
-          {#if rightPanel === 'detail'}
-            <KeyDetail />
-          {:else}
-            <Console />
-          {/if}
-        </div>
+        <div class="tab-body" class:hidden={rightPanel !== 'detail'}><KeyDetail /></div>
+        {#if consoleMounted}
+          <div class="tab-body" class:hidden={rightPanel !== 'console'}><Console /></div>
+        {/if}
       </section>
     </div>
+    <StatusBar />
+  </div>
+{/if}
 
-    {#if showAddConnection}
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="modal-overlay" on:click={() => showAddConnection = false}>
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="modal-content" on:click|stopPropagation>
-          <div class="modal-header">
-            <h3>Add Connection</h3>
-            <button class="btn btn-sm btn-icon" on:click={() => showAddConnection = false}>✕</button>
-          </div>
-          <ConnectionForm onConnected={handleConnected} />
-        </div>
-      </div>
-    {/if}
-  {/if}
-</div>
+{#if managerId !== null}
+  <Modal width={900} padded={false} onClose={() => manager?.requestClose()} maxHeight="calc(100vh - 48px)">
+    <div class="manager-host">
+      <ConnectionManager
+        bind:this={manager}
+        variant="modal"
+        initialId={managerId}
+        onClose={() => (managerId = null)}
+        onConnected={() => (managerId = null)}
+      />
+    </div>
+  </Modal>
+{/if}
 
 <style>
+  .welcome {
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-app);
+  }
+  .booting {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+
   .app {
     height: 100vh;
-    overflow: hidden;
-  }
-  .main-layout {
     display: grid;
-    height: 100vh;
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .layout {
+    display: grid;
+    min-height: 0;
     overflow: hidden;
   }
-  .panel-sidebar { overflow: hidden; }
-  .panel-keys {
-    overflow: hidden;
-    background: var(--bg-secondary);
-  }
-  .panel-right {
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    background: var(--bg-primary);
-  }
+  .layout.dragging { user-select: none; }
+  .pane { min-width: 0; min-height: 0; overflow: hidden; }
 
-  /* Resize handle — VS Code style */
-  .resize-handle {
-    width: 4px;
-    cursor: col-resize;
-    background: transparent;
+  .handle {
     position: relative;
-    z-index: 10;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background var(--transition-fast);
+    background: var(--border);
+    cursor: col-resize;
+    z-index: 5;
   }
-  .resize-handle:hover,
-  .resize-handle.active {
-    background: var(--accent);
+  .handle::after {
+    content: '';
+    position: absolute;
+    inset: 0 -3px;
   }
-  .resize-line {
-    width: 1px;
-    height: 100%;
-    background: var(--border-primary);
-    transition: background var(--transition-fast);
-  }
-  .resize-handle:hover .resize-line,
-  .resize-handle.active .resize-line {
-    background: transparent;
-  }
+  .handle:hover, .handle.active { background: var(--accent); }
 
-  /* Panel tabs */
-  .panel-tabs {
+  .right { display: flex; flex-direction: column; background: var(--bg-app); }
+  .tabs {
     display: flex;
-    border-bottom: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
+    gap: 2px;
+    height: 34px;
+    padding: 0 8px;
+    align-items: flex-end;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
     flex-shrink: 0;
   }
-  .panel-tab {
-    flex: 1;
-    background: none;
-    border: none;
-    padding: 8px 16px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-muted);
-    cursor: pointer;
-    border-bottom: 2px solid transparent;
-    transition: all var(--transition-fast);
-    font-family: var(--font-sans);
-  }
-  .panel-tab:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-  .panel-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    background: var(--bg-primary);
-  }
-  .tab-inner {
+  .tab {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
     gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    background: none;
+    color: var(--text-muted);
+    font-size: 12px;
+    cursor: pointer;
   }
-  .panel-content {
-    flex: 1;
-    overflow: hidden;
-  }
+  .tab:hover { color: var(--text-primary); }
+  .tab.on { color: var(--text-primary); border-bottom-color: var(--accent); }
+  .tab-body { flex: 1; min-height: 0; }
+  .tab-body.hidden { display: none; }
 
-  /* Modal */
-  .modal-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.7);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-  .modal-content {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-xl);
-    overflow: hidden;
-    box-shadow: var(--shadow-lg);
-    max-width: 520px;
-    width: 100%;
-  }
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--gap-lg) var(--gap-xl) 0;
-  }
-  .modal-header h3 { font-size: 16px; font-weight: 600; }
-  .modal-content :global(.connection-page) { height: auto; min-height: 0; }
-  .modal-content :global(.connection-container) { box-shadow: none; border: none; border-radius: 0; }
-  .modal-content :global(.logo-section) { display: none; }
+  .manager-host { height: min(600px, calc(100vh - 48px)); }
 </style>

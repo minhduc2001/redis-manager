@@ -1,14 +1,19 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte';
   import { createKey } from '$lib/stores/redis';
+  import { errorText } from '$lib/stores/toast';
+  import Modal from './Modal.svelte';
   import Icons from './Icons.svelte';
 
   export let onClose: () => void = () => {};
+  export let initialName = '';
 
-  let keyName = '';
-  let keyType: 'string' | 'hash' | 'list' | 'set' | 'zset' = 'string';
+  type KType = 'string' | 'hash' | 'list' | 'set' | 'zset';
+
+  let keyName = initialName;
+  let keyType: KType = 'string';
   let stringValue = '';
-  let hashField = '';
-  let hashValue = '';
+  let hashRows: { field: string; value: string }[] = [{ field: '', value: '' }];
   let listItem = '';
   let setMember = '';
   let zsetScore = '0';
@@ -16,368 +21,235 @@
   let ttl = '';
   let isSubmitting = false;
   let formError = '';
+  let nameEl: HTMLInputElement;
 
-  const types = [
-    { id: 'string', label: 'String', badge: 'badge-string' },
-    { id: 'hash', label: 'Hash', badge: 'badge-hash' },
-    { id: 'list', label: 'List', badge: 'badge-list' },
-    { id: 'set', label: 'Set', badge: 'badge-set' },
-    { id: 'zset', label: 'ZSet', badge: 'badge-zset' },
-  ] as const;
+  const types: { id: KType; label: string }[] = [
+    { id: 'string', label: 'String' },
+    { id: 'hash', label: 'Hash' },
+    { id: 'list', label: 'List' },
+    { id: 'set', label: 'Set' },
+    { id: 'zset', label: 'Sorted set' },
+  ];
 
-  function setTtlPreset(seconds: number) {
-    ttl = seconds > 0 ? String(seconds) : '';
+  const presets = [
+    { label: 'None', s: 0 },
+    { label: '1m', s: 60 },
+    { label: '1h', s: 3600 },
+    { label: '1d', s: 86400 },
+    { label: '7d', s: 604800 },
+  ];
+
+  onMount(async () => {
+    await tick();
+    nameEl?.focus();
+    nameEl?.setSelectionRange(keyName.length, keyName.length);
+  });
+
+  function buildPayload(): string | null {
+    switch (keyType) {
+      case 'string':
+        return stringValue;
+      case 'hash': {
+        const rows = hashRows.filter((r) => r.field.trim());
+        if (rows.length === 0) {
+          formError = 'Add at least one field';
+          return null;
+        }
+        return JSON.stringify(Object.fromEntries(rows.map((r) => [r.field.trim(), r.value])));
+      }
+      case 'list':
+        if (!listItem) return (formError = 'First element is required'), null;
+        return listItem;
+      case 'set':
+        if (!setMember) return (formError = 'Member is required'), null;
+        return setMember;
+      case 'zset': {
+        if (!zsetMember) return (formError = 'Member is required'), null;
+        const score = Number(zsetScore.trim() || '0');
+        if (!Number.isFinite(score)) return (formError = 'Score must be a number'), null;
+        return `${score} ${zsetMember}`;
+      }
+    }
   }
 
   async function handleSubmit() {
     formError = '';
-    const trimmedKey = keyName.trim();
-    if (!trimmedKey) {
+    const name = keyName.trim();
+    if (!name) {
       formError = 'Key name is required';
+      nameEl?.focus();
       return;
     }
+    const payload = buildPayload();
+    if (payload === null) return;
 
-    let payload = '';
-    if (keyType === 'string') {
-      payload = stringValue;
-    } else if (keyType === 'hash') {
-      if (!hashField.trim()) {
-        formError = 'Hash field name is required';
-        return;
-      }
-      payload = `${hashField.trim()}:${hashValue}`;
-    } else if (keyType === 'list') {
-      if (!listItem.trim()) {
-        formError = 'List item value is required';
-        return;
-      }
-      payload = listItem;
-    } else if (keyType === 'set') {
-      if (!setMember.trim()) {
-        formError = 'Set member value is required';
-        return;
-      }
-      payload = setMember;
-    } else if (keyType === 'zset') {
-      if (!zsetMember.trim()) {
-        formError = 'ZSet member is required';
-        return;
-      }
-      payload = `${zsetScore.trim() || '0'} ${zsetMember.trim()}`;
-    }
-
-    const ttlNum = ttl.trim() ? parseInt(ttl.trim()) : undefined;
-    if (ttlNum !== undefined && (isNaN(ttlNum) || ttlNum < 0)) {
-      formError = 'TTL must be a valid positive number';
+    const ttlNum = ttl.trim() ? Number(ttl.trim()) : undefined;
+    if (ttlNum !== undefined && (!Number.isInteger(ttlNum) || ttlNum < 0)) {
+      formError = 'TTL must be a whole number of seconds';
       return;
     }
 
     isSubmitting = true;
     try {
-      await createKey(trimmedKey, keyType, payload, ttlNum);
+      await createKey(name, keyType, payload, ttlNum || undefined);
       onClose();
-    } catch (e: any) {
-      formError = e.toString();
+    } catch (e) {
+      formError = errorText(e);
     } finally {
       isSubmitting = false;
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onClose();
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) handleSubmit();
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      handleSubmit();
+    }
   }
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown={onKey} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="modal-overlay" on:click={onClose}>
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-box animate-fade" on:click|stopPropagation>
-    <div class="modal-header">
-      <div class="modal-title-wrap">
-        <span class="icon-sparkle" style="color: var(--accent); display: flex;">
-          <Icons name="sparkle" size={16} />
-        </span>
-        <h3>Create New Key</h3>
-      </div>
-      <button class="btn-close" on:click={onClose} title="Close (Esc)">✕</button>
+<Modal title="New key" width={520} {onClose}>
+  <form class="form" on:submit|preventDefault={handleSubmit}>
+    <div class="field">
+      <label class="field-label" for="nk-name">Key name</label>
+      <input id="nk-name" class="input input-mono" bind:this={nameEl} bind:value={keyName} placeholder="user:1001:profile" spellcheck="false" />
     </div>
 
-    <form on:submit|preventDefault={handleSubmit} class="modal-body">
-      <!-- Key Name -->
-      <div class="form-group">
-        <label for="key-name">Key Name <span class="required">*</span></label>
-        <!-- svelte-ignore a11y_autofocus -->
-        <input
-          id="key-name"
-          class="input input-mono"
-          bind:value={keyName}
-          placeholder="e.g. user:1001:profile or app:config"
-          autofocus
-        />
+    <div class="field">
+      <span class="field-label">Type</span>
+      <div class="types">
+        {#each types as t}
+          <button type="button" class="type-btn t-{t.id}" class:on={keyType === t.id} on:click={() => (keyType = t.id)}>
+            {t.label}
+          </button>
+        {/each}
       </div>
+    </div>
 
-      <!-- Key Type -->
-      <div class="form-group">
-        <span class="label-text">Data Type</span>
-        <div class="type-selector">
-          {#each types as t}
-            <button
-              type="button"
-              class="type-pill"
-              class:selected={keyType === t.id}
-              on:click={() => keyType = t.id}
-            >
-              <span class="badge {t.badge}">{t.label}</span>
-            </button>
+    {#if keyType === 'string'}
+      <div class="field">
+        <label class="field-label" for="nk-str">Value</label>
+        <textarea id="nk-str" class="input input-mono" rows="7" bind:value={stringValue} placeholder="Text or JSON" spellcheck="false"></textarea>
+      </div>
+    {:else if keyType === 'hash'}
+      <div class="field">
+        <span class="field-label">Fields</span>
+        <div class="hash-rows">
+          {#each hashRows as row, i}
+            <div class="hash-row">
+              <input class="input input-mono" bind:value={row.field} placeholder="field" spellcheck="false" />
+              <input class="input input-mono" bind:value={row.value} placeholder="value" spellcheck="false" />
+              <button type="button" class="icon-btn danger" on:click={() => (hashRows = hashRows.filter((_, j) => j !== i))} disabled={hashRows.length === 1} title="Remove">
+                <Icons name="close" size={12} />
+              </button>
+            </div>
           {/each}
+          <button type="button" class="btn btn-sm btn-ghost add" on:click={() => (hashRows = [...hashRows, { field: '', value: '' }])}>
+            <Icons name="plus" size={12} /> Add field
+          </button>
         </div>
       </div>
-
-      <!-- Value Input Based on Type -->
-      {#if keyType === 'string'}
-        <div class="form-group">
-          <label for="string-value">String Value</label>
-          <textarea
-            id="string-value"
-            class="input input-mono textarea"
-            rows="5"
-            bind:value={stringValue}
-            placeholder="Enter string value or paste JSON..."
-          ></textarea>
-        </div>
-      {:else if keyType === 'hash'}
-        <div class="form-row">
-          <div class="form-group flex-1">
-            <label for="hash-field">Field Name <span class="required">*</span></label>
-            <input id="hash-field" class="input input-mono" bind:value={hashField} placeholder="e.g. name or email" />
-          </div>
-          <div class="form-group flex-2">
-            <label for="hash-val">Field Value</label>
-            <input id="hash-val" class="input input-mono" bind:value={hashValue} placeholder="Value for field" />
-          </div>
-        </div>
-      {:else if keyType === 'list'}
-        <div class="form-group">
-          <label for="list-item">Initial Item Value <span class="required">*</span></label>
-          <input id="list-item" class="input input-mono" bind:value={listItem} placeholder="First element in list" />
-        </div>
-      {:else if keyType === 'set'}
-        <div class="form-group">
-          <label for="set-member">Initial Member Value <span class="required">*</span></label>
-          <input id="set-member" class="input input-mono" bind:value={setMember} placeholder="Member value" />
-        </div>
-      {:else if keyType === 'zset'}
-        <div class="form-row">
-          <div class="form-group flex-1">
-            <label for="zset-score">Score</label>
-            <input id="zset-score" class="input input-mono" type="number" step="any" bind:value={zsetScore} placeholder="0" />
-          </div>
-          <div class="form-group flex-2">
-            <label for="zset-member">Member <span class="required">*</span></label>
-            <input id="zset-member" class="input input-mono" bind:value={zsetMember} placeholder="Member name" />
-          </div>
-        </div>
-      {/if}
-
-      <!-- TTL (Expiration) -->
-      <div class="form-group">
-        <div class="label-with-presets">
-          <label for="ttl-input">TTL (Seconds, optional)</label>
-          <div class="ttl-presets">
-            <button type="button" class="preset-chip" on:click={() => setTtlPreset(-1)}>No Expiry</button>
-            <button type="button" class="preset-chip" on:click={() => setTtlPreset(60)}>1m</button>
-            <button type="button" class="preset-chip" on:click={() => setTtlPreset(3600)}>1h</button>
-            <button type="button" class="preset-chip" on:click={() => setTtlPreset(86400)}>1d</button>
-          </div>
-        </div>
-        <input
-          id="ttl-input"
-          class="input input-mono"
-          type="number"
-          min="1"
-          bind:value={ttl}
-          placeholder="Leave blank for no expiration"
-        />
+    {:else if keyType === 'list'}
+      <div class="field">
+        <label class="field-label" for="nk-list">First element</label>
+        <input id="nk-list" class="input input-mono" bind:value={listItem} spellcheck="false" />
       </div>
-
-      {#if formError}
-        <div class="error-banner animate-fade">
-          <span>⚠</span> {formError}
-        </div>
-      {/if}
-
-      <div class="modal-footer">
-        <button type="button" class="btn" on:click={onClose}>Cancel</button>
-        <button type="submit" class="btn btn-primary" disabled={isSubmitting || !keyName.trim()} style="display: inline-flex; align-items: center; gap: 6px;">
-          {#if isSubmitting}
-            <span class="animate-spin" style="display: flex;"><Icons name="refresh" size={13} /></span>
-            <span>Creating...</span>
-          {:else}
-            <Icons name="plus" size={13} />
-            <span>Create Key</span>
-          {/if}
-        </button>
+    {:else if keyType === 'set'}
+      <div class="field">
+        <label class="field-label" for="nk-set">Member</label>
+        <input id="nk-set" class="input input-mono" bind:value={setMember} spellcheck="false" />
       </div>
-    </form>
-  </div>
-</div>
+    {:else if keyType === 'zset'}
+      <div class="zrow">
+        <div class="field">
+          <label class="field-label" for="nk-score">Score</label>
+          <input id="nk-score" class="input input-mono" bind:value={zsetScore} inputmode="decimal" />
+        </div>
+        <div class="field grow">
+          <label class="field-label" for="nk-zm">Member</label>
+          <input id="nk-zm" class="input input-mono" bind:value={zsetMember} spellcheck="false" />
+        </div>
+      </div>
+    {/if}
+
+    <div class="field">
+      <label class="field-label" for="nk-ttl">
+        Expire after (seconds)
+        <span class="presets">
+          {#each presets as p}
+            <button type="button" class="preset" class:on={(ttl || '0') === String(p.s)} on:click={() => (ttl = p.s ? String(p.s) : '')}>{p.label}</button>
+          {/each}
+        </span>
+      </label>
+      <input id="nk-ttl" class="input input-mono" bind:value={ttl} placeholder="No expiry" inputmode="numeric" />
+    </div>
+
+    {#if formError}
+      <div class="err"><Icons name="alert" size={13} /> {formError}</div>
+    {/if}
+    <button type="submit" hidden aria-label="Create"></button>
+  </form>
+
+  <svelte:fragment slot="footer">
+    <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
+    <button class="btn" on:click={onClose}>Cancel</button>
+    <button class="btn btn-primary" on:click={handleSubmit} disabled={isSubmitting || !keyName.trim()}>
+      {#if isSubmitting}<span class="animate-spin"><Icons name="refresh" size={13} /></span>{/if}
+      Create
+    </button>
+  </svelte:fragment>
+</Modal>
 
 <style>
-  .modal-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.75);
-    backdrop-filter: blur(6px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-  .modal-box {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-xl);
-    width: 90%;
-    max-width: 520px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 24px rgba(0, 212, 255, 0.08);
-    overflow: hidden;
-  }
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--gap-lg) var(--gap-xl);
-    border-bottom: 1px solid var(--border-primary);
-  }
-  .modal-title-wrap {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-  }
-  .modal-title-wrap h3 {
-    font-size: 15px;
-    font-weight: 600;
-  }
-  .icon-sparkle {
-    font-size: 16px;
-  }
-  .btn-close {
-    background: none;
-    border: none;
-    color: var(--text-muted);
-    font-size: 14px;
-    cursor: pointer;
-    padding: 4px 8px;
-    border-radius: var(--radius-sm);
-    transition: all var(--transition-fast);
-  }
-  .btn-close:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .modal-body {
-    padding: var(--gap-xl);
-    display: flex;
-    flex-direction: column;
-    gap: var(--gap-md);
-  }
-
-  .form-group {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .form-group label, .label-text {
-    font-size: 11px;
-    font-weight: 600;
+  .form { display: flex; flex-direction: column; gap: 14px; }
+  .types { display: flex; gap: 4px; }
+  .type-btn {
+    flex: 1;
+    height: 28px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    border-radius: var(--radius-md);
     color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-  }
-  .required {
-    color: var(--error);
-  }
-  .form-row {
-    display: flex;
-    gap: var(--gap-md);
-  }
-  .flex-1 { flex: 1; }
-  .flex-2 { flex: 2; }
-
-  .textarea {
-    resize: vertical;
-    min-height: 90px;
-    line-height: 1.4;
-  }
-
-  .type-selector {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .type-pill {
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-    padding: 4px 8px;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-  .type-pill:hover {
-    border-color: var(--border-accent);
-  }
-  .type-pill.selected {
-    background: var(--bg-active);
-    border-color: var(--accent);
-    box-shadow: 0 0 8px var(--accent-glow);
-  }
-
-  .label-with-presets {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .ttl-presets {
-    display: flex;
-    gap: 4px;
-  }
-  .preset-chip {
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    color: var(--text-muted);
-    font-size: 10px;
-    padding: 1px 6px;
-    border-radius: 4px;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-  .preset-chip:hover {
-    color: var(--accent);
-    border-color: var(--accent);
-  }
-
-  .error-banner {
-    padding: var(--gap-sm) var(--gap-md);
-    background: rgba(255, 82, 82, 0.1);
-    border: 1px solid rgba(255, 82, 82, 0.25);
-    border-radius: var(--radius-sm);
-    color: var(--error);
     font-size: 12px;
+    cursor: pointer;
+  }
+  .type-btn:hover { border-color: #40434c; color: var(--text-primary); }
+  .type-btn.on { color: var(--text-primary); background: var(--bg-active); border-color: currentColor; }
+  .type-btn.t-string.on { color: var(--type-string); }
+  .type-btn.t-hash.on { color: var(--type-hash); }
+  .type-btn.t-list.on { color: var(--type-list); }
+  .type-btn.t-set.on { color: var(--type-set); }
+  .type-btn.t-zset.on { color: var(--type-zset); }
+
+  .hash-rows { display: flex; flex-direction: column; gap: 6px; }
+  .hash-row { display: grid; grid-template-columns: 1fr 1.5fr 24px; gap: 6px; align-items: center; }
+  .add { align-self: flex-start; }
+  .zrow { display: grid; grid-template-columns: 120px 1fr; gap: 10px; }
+
+  .presets { margin-left: auto; display: flex; gap: 3px; }
+  .preset {
+    border: none;
+    background: var(--bg-raised);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .preset:hover { color: var(--text-primary); }
+  .preset.on { background: var(--accent-weak); color: var(--accent-text); }
+
+  .err {
     display: flex;
     align-items: center;
     gap: 6px;
+    padding: 7px 10px;
+    border-radius: var(--radius-md);
+    background: var(--error-weak);
+    color: #f08a83;
+    font-size: 12px;
   }
-
-  .modal-footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--gap-md);
-    margin-top: var(--gap-md);
-  }
+  .kbd-hint { margin-right: auto; font-size: 11px; color: var(--text-muted); }
 </style>

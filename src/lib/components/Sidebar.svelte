@@ -2,608 +2,349 @@
   import { onMount } from 'svelte';
   import { getVersion } from '@tauri-apps/api/app';
   import {
-    isConnected,
+    savedConnections,
     connectionTabs,
     activeConnectionId,
-    serverInfo,
+    connectingIds,
+    connectSaved,
     disconnectRedis,
     switchConnection,
-    error,
+    duplicateConnection,
+    removeConnection,
+    moveConnection,
   } from '$lib/stores/redis';
+  import { notifyError } from '$lib/stores/toast';
+  import { connColor, colorVar, hostLabel } from '$lib/connColors';
+  import type { SavedConnection } from '$lib/types';
   import Icons from './Icons.svelte';
   import AboutModal from './AboutModal.svelte';
+  import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
-  export let onAddConnection: () => void = () => {};
+  /** Opens the connection manager: 'new' or a saved connection id. */
+  export let onManage: (id: string | 'new') => void = () => {};
 
-  let confirmDisconnectId: string | null = null;
-  let confirmDisconnectName: string = '';
   let appVersion = '';
-  let showAboutModal = false;
+  let showAbout = false;
+  let query = '';
+  let menu: { x: number; y: number; items: MenuItem[] } | null = null;
+  let confirmDelete: SavedConnection | null = null;
+  let dragId: string | null = null;
+  let dropIndex: number | null = null;
 
   onMount(async () => {
     try {
       appVersion = await getVersion();
-    } catch (e) {
-      console.warn('Failed to get app version:', e);
-    }
+    } catch {}
   });
 
-  $: uptime = $serverInfo ? formatUptime(parseInt($serverInfo.uptime_in_seconds)) : '';
-  $: formattedTotalKeys = $serverInfo?.total_keys ? formatNumber($serverInfo.total_keys) : '0';
+  $: openIds = new Set($connectionTabs.map((t) => t.id));
+  $: q = query.trim().toLowerCase();
+  $: list = q
+    ? $savedConnections.filter((c) => c.name.toLowerCase().includes(q) || c.url.toLowerCase().includes(q))
+    : $savedConnections;
+  $: openCount = $connectionTabs.length;
 
-  function formatNumber(str: string): string {
-    const num = parseInt(str);
-    if (isNaN(num)) return str;
-    return num.toLocaleString();
-  }
-
-  function formatUptime(seconds: number): string {
-    if (isNaN(seconds)) return 'N/A';
-    const d = Math.floor(seconds / 86400);
-    const h = Math.floor((seconds % 86400) / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    if (d > 0) return `${d}d ${h}h`;
-    if (h > 0) return `${h}h ${m}m`;
-    return `${m}m`;
-  }
-
-  async function handleSwitch(id: string) {
-    if (id !== $activeConnectionId) {
-      await switchConnection(id);
+  async function activate(c: SavedConnection) {
+    if (openIds.has(c.id)) {
+      await switchConnection(c.id);
+      return;
+    }
+    try {
+      await connectSaved(c);
+    } catch (e) {
+      notifyError(`${c.name}: ${e}`);
     }
   }
 
-  function askDisconnect(id: string, name: string) {
-    confirmDisconnectId = id;
-    confirmDisconnectName = name;
+  function openMenu(e: MouseEvent, c: SavedConnection) {
+    e.preventDefault();
+    const open = openIds.has(c.id);
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        open
+          ? { label: 'Disconnect', icon: 'unplug', action: () => disconnectRedis(c.id) }
+          : { label: 'Connect', icon: 'plug', action: () => activate(c) },
+        { label: 'Edit…', icon: 'edit', action: () => onManage(c.id) },
+        { label: 'Duplicate', icon: 'duplicate', action: () => duplicateConnection(c.id) },
+        { separator: true },
+        { label: 'Copy host', icon: 'copy', action: () => navigator.clipboard.writeText(c.url) },
+        { separator: true },
+        { label: 'Delete…', icon: 'trash', danger: true, action: () => (confirmDelete = c) },
+      ],
+    };
   }
 
-  async function doDisconnect() {
-    if (confirmDisconnectId) {
-      await disconnectRedis(confirmDisconnectId);
+  function onDragStart(e: DragEvent, id: string) {
+    dragId = id;
+    e.dataTransfer?.setData('text/plain', id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  }
+  function onDragOver(e: DragEvent, index: number) {
+    if (!dragId || q) return;
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    dropIndex = e.clientY < r.top + r.height / 2 ? index : index + 1;
+  }
+  function onDrop() {
+    if (dragId && dropIndex !== null) {
+      const from = $savedConnections.findIndex((c) => c.id === dragId);
+      moveConnection(dragId, from < dropIndex ? dropIndex - 1 : dropIndex);
     }
-    confirmDisconnectId = null;
-  }
-
-  function getEnvColor(name: string): string {
-    const n = name.toLowerCase();
-    if (n.includes('prod')) return '#ef4444';
-    if (n.includes('uat') || n.includes('staging')) return '#f59e0b';
-    if (n.includes('dev') || n.includes('local')) return '#10b981';
-    return '#06b6d4';
+    dragId = null;
+    dropIndex = null;
   }
 </script>
 
 <div class="sidebar">
-  <div class="sidebar-header">
-    <div class="app-logo">
-      <div class="logo-icon-wrap">
-        <img src="/favicon.png" alt="Redis Manager" class="app-icon-img" />
-      </div>
-      <div class="logo-text-wrap">
-        <span class="app-title">Redis Manager</span>
-        {#if appVersion}
-          <span class="app-ver">v{appVersion}</span>
-        {/if}
-      </div>
-    </div>
-  </div>
-
-  <div class="sidebar-body">
-    <!-- Connections Section -->
-    {#if $connectionTabs.length > 0}
-      <div class="conn-section">
-        <div class="section-header">
-          <div class="section-title-wrap">
-            <span class="section-label">Connections</span>
-            <span class="conn-count">{$connectionTabs.length}</span>
-          </div>
-          <button class="btn-add" on:click={onAddConnection} title="Add another Redis connection">
-            <Icons name="plus" size={13} />
-          </button>
-        </div>
-
-        <div class="conn-list">
-          {#each $connectionTabs as tab (tab.id)}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div
-              class="conn-card"
-              class:active={tab.is_active}
-              on:click={() => handleSwitch(tab.id)}
-            >
-              <div class="card-indicator" style="background: {tab.is_active ? getEnvColor(tab.name) : 'transparent'}"></div>
-              <div class="card-content">
-                <div class="card-top">
-                  <span
-                    class="card-dot"
-                    class:active={tab.is_active}
-                    style="--dot-color: {getEnvColor(tab.name)}"
-                  ></span>
-                  <span class="card-name" title={tab.name}>{tab.name}</span>
-                  <span class="card-mode badge {tab.mode === 'cluster' ? 'badge-hash' : 'badge-string'}">
-                    {tab.mode === 'cluster' ? 'CLUSTER' : 'STANDALONE'}
-                  </span>
-                </div>
-                <div class="card-bottom">
-                  <span class="card-status">{tab.is_active ? '● Active' : 'Connected'}</span>
-                  <span class="card-url truncate" title={tab.url}>{tab.url}</span>
-                </div>
-              </div>
-              <button
-                class="card-close"
-                on:click|stopPropagation={() => askDisconnect(tab.id, tab.name)}
-                title="Disconnect"
-              >
-                <Icons name="close" size={12} />
-              </button>
-            </div>
-          {/each}
-        </div>
-      </div>
-    {/if}
-
-    <!-- Server Info Metrics -->
-    {#if $isConnected && $serverInfo}
-      <div class="server-info animate-fade">
-        <div class="info-header">
-          <span class="info-title">SERVER STATS</span>
-          <span class="badge { $serverInfo.mode === 'cluster' ? 'badge-hash' : 'badge-string' }">
-            {$serverInfo.mode.toUpperCase()}
-          </span>
-        </div>
-
-        <div class="info-grid">
-          <div class="info-item">
-            <span class="info-label">Version</span>
-            <span class="info-value mono">{$serverInfo.version}</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">Memory</span>
-            <span class="info-value mono text-accent">{$serverInfo.used_memory_human}</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">Total Keys</span>
-            <span class="info-value mono text-success">{formattedTotalKeys}</span>
-          </div>
-          <div class="info-item">
-            <span class="info-label">Clients</span>
-            <span class="info-value mono">{$serverInfo.connected_clients}</span>
-          </div>
-          <div class="info-item full-width">
-            <span class="info-label">Uptime</span>
-            <span class="info-value mono">{uptime}</span>
-          </div>
-        </div>
-      </div>
-    {/if}
-
-    {#if $error}
-      <div class="error-banner animate-fade">
-        <div class="error-msg truncate">⚠ {$error}</div>
-        <button class="btn btn-sm btn-icon" on:click={() => error.set(null)}>✕</button>
-      </div>
-    {/if}
-  </div>
-
-  <!-- Footer with author information -->
-  <div class="sidebar-footer">
-    <button class="btn-author" on:click={() => showAboutModal = true} title="Xem thông tin tác giả">
-      <div class="author-mini-card">
-        <div class="author-avatar-mini">MD</div>
-        <div class="author-meta-mini">
-          <span class="author-name-text">Ngô Minh Đức</span>
-          <span class="author-sub-text">Tác giả • About</span>
-        </div>
-      </div>
-      <div class="author-info-icon">
-        <Icons name="info" size={14} />
-      </div>
+  <div class="brand">
+    <img src="/favicon.png" alt="" class="logo" />
+    <span class="title">Redis Manager</span>
+    <button class="icon-btn" on:click={() => (showAbout = true)} title="About">
+      <Icons name="info" size={13} />
     </button>
   </div>
 
-  <!-- Confirm Disconnect Modal -->
-  {#if confirmDisconnectId}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="confirm-overlay" on:click={() => confirmDisconnectId = null}>
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="confirm-modal animate-fade" on:click|stopPropagation>
-        <p>Disconnect <strong>{confirmDisconnectName}</strong>?</p>
-        <div class="confirm-actions">
-          <button class="btn btn-sm" on:click={() => confirmDisconnectId = null}>Cancel</button>
-          <button class="btn btn-sm btn-danger" on:click={doDisconnect}>Disconnect</button>
-        </div>
-      </div>
+  <div class="section-head">
+    <span class="section-label">Connections</span>
+    {#if openCount > 0}<span class="count" title="Open connections">{openCount} open</span>{/if}
+    <span class="spacer"></span>
+    <button class="icon-btn" on:click={() => onManage($activeConnectionId ?? 'new')} title="Manage connections">
+      <Icons name="settings" size={13} />
+    </button>
+    <button class="icon-btn" on:click={() => onManage('new')} title="New connection">
+      <Icons name="plus" size={14} />
+    </button>
+  </div>
+
+  {#if $savedConnections.length > 5}
+    <div class="filter">
+      <Icons name="search" size={12} />
+      <input bind:value={query} placeholder="Filter…" spellcheck="false" />
+      {#if query}
+        <button class="icon-btn tiny" on:click={() => (query = '')}><Icons name="close" size={10} /></button>
+      {/if}
     </div>
   {/if}
 
-  {#if showAboutModal}
-    <AboutModal onClose={() => showAboutModal = false} />
-  {/if}
+  <div class="conn-list" on:dragend={onDrop} role="list">
+    {#each list as c, i (c.id)}
+      {@const open = openIds.has(c.id)}
+      {@const active = $activeConnectionId === c.id}
+      {@const busy = $connectingIds.has(c.id)}
+      {#if dropIndex === i && dragId}<div class="drop-line"></div>{/if}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="conn"
+        class:open
+        class:active
+        role="listitem"
+        draggable={!q}
+        on:dragstart={(e) => onDragStart(e, c.id)}
+        on:dragover={(e) => onDragOver(e, i)}
+        on:drop|preventDefault={onDrop}
+        on:click={() => activate(c)}
+        on:contextmenu={(e) => openMenu(e, c)}
+        title="{c.name}\n{c.url}"
+      >
+        <span class="tag" style="background: {colorVar(connColor(c))}"></span>
+        <div class="conn-text">
+          <span class="conn-name">{c.name}</span>
+          <span class="conn-host">{hostLabel(c.url)}</span>
+        </div>
+        <div class="conn-right">
+          {#if busy}
+            <span class="animate-spin muted"><Icons name="refresh" size={12} /></span>
+          {:else}
+            <span class="status" class:on={open} title={open ? 'Connected' : 'Not connected'}></span>
+          {/if}
+          <div class="hover-actions">
+            <button class="icon-btn" on:click|stopPropagation={() => onManage(c.id)} title="Edit connection">
+              <Icons name="edit" size={12} />
+            </button>
+            {#if open}
+              <button class="icon-btn danger" on:click|stopPropagation={() => disconnectRedis(c.id)} title="Disconnect">
+                <Icons name="unplug" size={12} />
+              </button>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/each}
+    {#if dropIndex === list.length && dragId}<div class="drop-line"></div>{/if}
+
+    {#if list.length === 0}
+      <div class="empty">
+        {#if q}No match for “{query}”{:else}No saved connections{/if}
+      </div>
+    {/if}
+  </div>
+
+  <button class="footer" on:click={() => (showAbout = true)} title="About">
+    <span>Ngô Minh Đức</span>
+    {#if appVersion}<span class="ver">v{appVersion}</span>{/if}
+  </button>
 </div>
+
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => (menu = null)} />
+{/if}
+
+{#if confirmDelete}
+  {@const c = confirmDelete}
+  <ConfirmDialog
+    title="Delete connection"
+    confirmLabel="Delete"
+    danger
+    onConfirm={async () => {
+      confirmDelete = null;
+      await removeConnection(c.id);
+    }}
+    onCancel={() => (confirmDelete = null)}
+  >
+    Delete saved connection <strong>{c.name}</strong>?
+  </ConfirmDialog>
+{/if}
+
+{#if showAbout}
+  <AboutModal onClose={() => (showAbout = false)} />
+{/if}
 
 <style>
   .sidebar {
     display: flex;
     flex-direction: column;
     height: 100%;
-    background: var(--bg-secondary);
-    border-right: 1px solid var(--border-primary);
-    overflow: hidden;
+    min-height: 0;
+    background: var(--bg-app);
+    border-right: 1px solid var(--border);
   }
-
-  .sidebar-body {
-    flex: 1;
-    overflow-y: auto;
+  .brand {
     display: flex;
-    flex-direction: column;
-  }
-
-  .sidebar-header {
-    padding: var(--gap-md) var(--gap-md);
-    border-bottom: 1px solid var(--border-primary);
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 8px 0 12px;
+    border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
-  .app-logo {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .logo-icon-wrap {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .app-icon-img {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    object-fit: cover;
-    box-shadow: 0 2px 8px rgba(0, 212, 255, 0.25);
-  }
-  .logo-text-wrap {
-    display: flex;
-    flex-direction: column;
-  }
-  .app-title {
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: -0.2px;
-    background: linear-gradient(135deg, var(--accent), #c084fc);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-  }
-  .app-ver {
-    font-size: 10px;
-    color: var(--text-muted);
-    font-family: var(--font-mono);
-  }
+  .logo { width: 18px; height: 18px; border-radius: 4px; }
+  .title { flex: 1; font-size: 12.5px; font-weight: 600; letter-spacing: -0.1px; }
 
-  /* Connection section */
-  .conn-section {
-    border-bottom: 1px solid var(--border-primary);
-    flex-shrink: 0;
-  }
-  .section-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--gap-sm) var(--gap-md);
-  }
-  .section-title-wrap {
+  .section-head {
     display: flex;
     align-items: center;
     gap: 6px;
+    padding: 10px 6px 6px 12px;
+    flex-shrink: 0;
   }
-  .section-label {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.6px;
-    color: var(--text-muted);
-  }
-  .conn-count {
-    font-size: 9px;
-    font-weight: 700;
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-secondary);
-    padding: 1px 6px;
-    border-radius: 999px;
-  }
-  .btn-add {
-    background: none;
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
-    cursor: pointer;
-    padding: 2px 6px;
+  .count { font-size: 10.5px; color: var(--success); }
+  .spacer { flex: 1; }
+
+  .filter {
     display: flex;
     align-items: center;
-    justify-content: center;
-    transition: all var(--transition-fast);
+    gap: 6px;
+    margin: 0 8px 6px;
+    height: 26px;
+    padding: 0 4px 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    flex-shrink: 0;
   }
-  .btn-add:hover {
-    color: var(--accent);
-    border-color: var(--accent);
-    background: rgba(0, 212, 255, 0.08);
+  .filter:focus-within { border-color: var(--border-focus); }
+  .filter input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: none;
+    font-size: 12px;
+    color: var(--text-primary);
   }
+  .filter input::placeholder { color: var(--text-faint); }
+  .icon-btn.tiny { width: 18px; height: 18px; }
 
   .conn-list {
-    padding: 0 var(--gap-xs) var(--gap-sm);
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 6px 8px;
   }
-
-  /* Connection card */
-  .conn-card {
+  .conn {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 7px 8px;
+    gap: 8px;
+    padding: 5px 6px 5px 4px;
+    border-radius: var(--radius-md);
     cursor: pointer;
-    transition: all var(--transition-fast);
-    border-radius: var(--radius-sm);
     position: relative;
-    overflow: hidden;
   }
-  .conn-card:hover {
-    background: var(--bg-hover);
-  }
-  .conn-card.active {
-    background: var(--bg-active);
-    box-shadow: inset 0 0 12px rgba(0, 212, 255, 0.05);
-  }
-
-  .card-indicator {
+  .conn:hover { background: var(--bg-hover); }
+  .conn.active { background: var(--bg-selected); }
+  .tag {
     width: 3px;
-    height: 30px;
+    align-self: stretch;
     border-radius: 2px;
     flex-shrink: 0;
-    transition: background var(--transition-fast);
+    opacity: 0.9;
   }
-
-  .card-content {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .card-top {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .card-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    flex-shrink: 0;
-    transition: all var(--transition-fast);
-  }
-  .card-dot.active {
-    background: var(--dot-color, var(--success));
-    box-shadow: 0 0 6px var(--dot-color, var(--success));
-  }
-  .card-name {
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
+  .conn-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+  .conn-name {
+    font-size: 12.5px;
+    color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
-    flex: 1;
-    min-width: 0;
+    white-space: nowrap;
   }
-  .card-mode {
-    font-size: 8px;
-    padding: 1px 5px;
-    flex-shrink: 0;
-  }
-  .card-bottom {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-left: 12px;
-    font-size: 10px;
-  }
-  .card-status {
-    color: var(--text-accent);
-    font-weight: 500;
-  }
-  .card-url {
-    color: var(--text-muted);
+  .conn.open .conn-name { color: var(--text-primary); }
+  .conn.active .conn-name { font-weight: 600; }
+  .conn-host {
     font-family: var(--font-mono);
-    font-size: 10px;
-    flex: 1;
-  }
-
-  .card-close {
-    background: none;
-    border: none;
+    font-size: 10.5px;
     color: var(--text-muted);
-    cursor: pointer;
-    padding: 4px;
-    border-radius: 4px;
-    opacity: 0;
-    transition: all var(--transition-fast);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .conn-card:hover .card-close {
-    opacity: 1;
-  }
-  .card-close:hover {
-    color: var(--error);
-    background: rgba(255, 82, 82, 0.12);
-  }
-
-  /* Server Info */
-  .server-info {
-    padding: var(--gap-md) var(--gap-md);
-    border-bottom: 1px solid var(--border-primary);
-    flex-shrink: 0;
-  }
-  .info-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 8px;
-  }
-  .info-title {
-    font-size: 10px;
-    font-weight: 700;
-    color: var(--text-muted);
-    letter-spacing: 0.6px;
-  }
-  .info-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .info-item {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    background: var(--bg-primary);
-    padding: 6px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-primary);
-  }
-  .info-item.full-width {
-    grid-column: span 2;
-  }
-  .info-label {
-    font-size: 9px;
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-  }
-  .info-value {
-    font-size: 11px;
-    font-weight: 600;
-  }
-
-  .error-banner {
-    margin: var(--gap-sm) var(--gap-md);
-    padding: var(--gap-sm) var(--gap-md);
-    background: rgba(255, 82, 82, 0.1);
-    border: 1px solid rgba(255, 82, 82, 0.25);
-    border-radius: var(--radius-sm);
-    font-size: 11px;
-    color: var(--error);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--gap-sm);
-  }
-  .error-msg {
-    flex: 1;
-  }
-
-  /* Confirm modal */
-  .confirm-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(4px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  }
-  .confirm-modal {
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-lg);
-    padding: var(--gap-lg);
-    min-width: 280px;
-    box-shadow: var(--shadow-lg);
-  }
-  .confirm-modal p {
-    font-size: 13px;
-    margin-bottom: var(--gap-md);
-  }
-  .confirm-actions {
-    display: flex;
-    gap: var(--gap-sm);
-    justify-content: flex-end;
-  }
-
-  /* Footer with author info */
-  .sidebar-footer {
-    padding: 8px var(--gap-md);
-    border-top: 1px solid var(--border-primary);
-    background: var(--bg-primary);
-    flex-shrink: 0;
-  }
-
-  .btn-author {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 6px 10px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-  .btn-author:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-accent);
-  }
-
-  .author-mini-card {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    text-align: left;
-  }
-  .author-avatar-mini {
-    width: 24px;
-    height: 24px;
+  .conn-right { display: flex; align-items: center; flex-shrink: 0; }
+  .status {
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: linear-gradient(135deg, #ef4444, #38bdf8);
+    border: 1px solid var(--text-faint);
+    margin: 0 4px;
+  }
+  .status.on { background: var(--success); border-color: var(--success); }
+  .muted { color: var(--text-muted); margin: 0 2px; }
+  .hover-actions { display: none; }
+  .conn:hover .hover-actions { display: flex; }
+  .conn:hover .status, .conn:hover .muted { display: none; }
+  .hover-actions .icon-btn { width: 22px; height: 22px; }
+
+  .drop-line { height: 2px; background: var(--accent); border-radius: 1px; margin: 0 4px; }
+  .empty { padding: 16px 8px; text-align: center; color: var(--text-muted); font-size: 12px; }
+
+  .footer {
     display: flex;
     align-items: center;
-    justify-content: center;
-    font-size: 10px;
-    font-weight: 700;
-    color: #fff;
-    flex-shrink: 0;
-    box-shadow: 0 1px 4px rgba(0, 212, 255, 0.3);
-  }
-  .author-meta-mini {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.2;
-  }
-  .author-name-text {
+    justify-content: space-between;
+    gap: 8px;
+    height: 30px;
+    padding: 0 12px;
+    border: none;
+    border-top: 1px solid var(--border);
+    background: none;
+    color: var(--text-muted);
     font-size: 11px;
-    font-weight: 600;
-    color: var(--text-primary);
+    cursor: pointer;
+    flex-shrink: 0;
   }
-  .author-sub-text {
-    font-size: 9px;
-    color: var(--text-muted);
-  }
-  .author-info-icon {
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    transition: color var(--transition-fast);
-  }
-  .btn-author:hover .author-info-icon {
-    color: var(--accent);
-  }
+  .footer:hover { color: var(--text-secondary); }
+  .ver { font-family: var(--font-mono); font-size: 10.5px; }
 </style>

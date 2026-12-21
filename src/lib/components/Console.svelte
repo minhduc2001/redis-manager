@@ -1,67 +1,82 @@
 <script lang="ts">
-  import { tauriInvoke } from '$lib/stores/redis';
+  import { tick } from 'svelte';
+  import { tauriInvoke, activeConnectionId, savedConnections, connectionTabs } from '$lib/stores/redis';
+  import { connColor, colorVar } from '$lib/connColors';
   import Icons from './Icons.svelte';
 
-  interface HistoryEntry {
+  interface Entry {
+    id: number;
     command: string;
     result: string;
     isError: boolean;
-    timestamp: number;
+    ms: number;
+    conn: string;
   }
 
+  const HISTORY_KEY = 'redis-manager-cli-history';
+  const DANGEROUS = /^(FLUSHALL|FLUSHDB|SHUTDOWN|DEBUG|KEYS|CONFIG\s+SET|CONFIG\s+RESETSTAT|SCRIPT\s+FLUSH|CLUSTER\s+(RESET|FAILOVER|FORGET)|REPLICAOF|SLAVEOF|MIGRATE|SWAPDB)\b/i;
+
   let inputValue = '';
-  let history: HistoryEntry[] = [];
+  let entries: Entry[] = [];
+  let seq = 0;
   let commandHistory: string[] = [];
+  try {
+    commandHistory = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+  } catch {}
   let historyIndex = -1;
+  let draft = '';
   let executing = false;
   let outputEl: HTMLDivElement;
-  let consoleFilter = '';
+  let inputEl: HTMLInputElement;
+  let pendingDanger: string | null = null;
 
-  $: filteredHistory = consoleFilter.trim()
-    ? history.filter((entry) =>
-        entry.command.toLowerCase().includes(consoleFilter.trim().toLowerCase()) ||
-        entry.result.toLowerCase().includes(consoleFilter.trim().toLowerCase())
-      )
-    : history;
+  $: tab = $connectionTabs.find((t) => t.id === $activeConnectionId);
+  $: saved = $savedConnections.find((c) => c.id === $activeConnectionId);
+  $: connName = saved?.name ?? tab?.name ?? '';
+  $: color = connColor(saved ?? (tab ? { name: tab.name } : null));
 
-  async function executeCommand() {
+  async function scrollBottom() {
+    await tick();
+    if (outputEl) outputEl.scrollTop = outputEl.scrollHeight;
+  }
+
+  async function execute() {
     const cmd = inputValue.trim();
     if (!cmd || executing) return;
 
-    commandHistory = [cmd, ...commandHistory.slice(0, 99)];
+    if (DANGEROUS.test(cmd) && pendingDanger !== cmd) {
+      pendingDanger = cmd;
+      return;
+    }
+    pendingDanger = null;
+
+    commandHistory = [cmd, ...commandHistory.filter((c) => c !== cmd)].slice(0, 200);
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(commandHistory));
+    } catch {}
     historyIndex = -1;
     inputValue = '';
     executing = true;
-
+    const started = performance.now();
     try {
       const result = await tauriInvoke<string>('execute_command', { command: cmd });
-      history = [...history, {
-        command: cmd,
-        result,
-        isError: false,
-        timestamp: Date.now(),
-      }];
-    } catch (e: any) {
-      history = [...history, {
-        command: cmd,
-        result: e.toString(),
-        isError: true,
-        timestamp: Date.now(),
-      }];
+      entries = [...entries, { id: ++seq, command: cmd, result, isError: false, ms: performance.now() - started, conn: connName }];
+    } catch (e) {
+      entries = [...entries, { id: ++seq, command: cmd, result: String(e), isError: true, ms: performance.now() - started, conn: connName }];
     }
-
+    if (entries.length > 500) entries = entries.slice(-500);
     executing = false;
-    // Scroll to bottom
-    setTimeout(() => {
-      if (outputEl) outputEl.scrollTop = outputEl.scrollHeight;
-    }, 10);
+    await scrollBottom();
+    inputEl?.focus();
   }
 
   function handleKeyDown(e: KeyboardEvent) {
     if (e.key === 'Enter') {
-      executeCommand();
+      e.preventDefault();
+      execute();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      if (historyIndex === -1) draft = inputValue;
       if (historyIndex < commandHistory.length - 1) {
         historyIndex++;
         inputValue = commandHistory[historyIndex];
@@ -71,104 +86,96 @@
       if (historyIndex > 0) {
         historyIndex--;
         inputValue = commandHistory[historyIndex];
-      } else {
+      } else if (historyIndex === 0) {
         historyIndex = -1;
-        inputValue = '';
+        inputValue = draft;
       }
+    } else if (e.key === 'Escape') {
+      if (pendingDanger) {
+        e.preventDefault();
+        pendingDanger = null;
+      }
+    } else if (e.key.toLowerCase() === 'l' && e.ctrlKey) {
+      e.preventDefault();
+      entries = [];
     }
   }
 
-  function clearHistory() {
-    history = [];
-  }
+  $: if (pendingDanger && inputValue.trim() !== pendingDanger) pendingDanger = null;
 
-  // Common command suggestions
   const suggestions = [
-    { cmd: 'PING', desc: 'Test connection' },
-    { cmd: 'INFO server', desc: 'Server info' },
-    { cmd: 'DBSIZE', desc: 'Total keys' },
-    { cmd: 'KEYS *pattern*', desc: 'Find keys' },
-    { cmd: 'GET key', desc: 'Get string' },
-    { cmd: 'HGETALL key', desc: 'Get hash' },
-    { cmd: 'LRANGE key 0 -1', desc: 'Get list' },
-    { cmd: 'SMEMBERS key', desc: 'Get set' },
-    { cmd: 'TTL key', desc: 'Get TTL' },
-    { cmd: 'TYPE key', desc: 'Get type' },
+    'INFO server',
+    'DBSIZE',
+    'MEMORY USAGE <key>',
+    'SCAN 0 MATCH user:* COUNT 100',
+    'TTL <key>',
+    'OBJECT ENCODING <key>',
+    'SLOWLOG GET 10',
+    'CLIENT LIST',
   ];
+
+  function useSuggestion(s: string) {
+    inputValue = s;
+    tick().then(() => {
+      inputEl?.focus();
+      const i = s.indexOf('<');
+      if (i >= 0) inputEl?.setSelectionRange(i, s.indexOf('>') + 1);
+    });
+  }
 </script>
 
 <div class="console">
-  <div class="console-header">
-    <span class="console-title" style="display: inline-flex; align-items: center; gap: 6px;">
-      <Icons name="terminal" size={14} />
-      <span>Redis CLI</span>
-    </span>
-    <div class="console-actions">
-      {#if history.length > 0}
-        <div class="console-filter-wrap">
-          <input
-            class="input input-sm console-filter-input"
-            bind:value={consoleFilter}
-            placeholder="Filter output..."
-          />
-          {#if consoleFilter}
-            <button class="clear-mini-btn" on:click={() => consoleFilter = ''}>✕</button>
-          {/if}
-        </div>
-      {/if}
-      <button class="btn btn-sm" on:click={clearHistory} disabled={history.length === 0}>Clear</button>
-    </div>
-  </div>
-
-  <div class="console-output" bind:this={outputEl}>
-    {#if history.length === 0}
-      <div class="console-welcome">
-        <p class="text-muted">Type Redis commands below. Examples:</p>
+  <div class="output selectable" bind:this={outputEl}>
+    {#if entries.length === 0}
+      <div class="welcome">
+        <p>Run any Redis command against <strong style="color: {colorVar(color)}">{connName || 'the active connection'}</strong>.</p>
+        <p class="sub"><kbd>↑</kbd> <kbd>↓</kbd> history · <kbd>Ctrl</kbd>+<kbd>L</kbd> clear · destructive commands ask for confirmation</p>
         <div class="suggestions">
           {#each suggestions as s}
-            <button class="suggestion" on:click={() => { inputValue = s.cmd; }}>
-              <span class="suggestion-cmd">{s.cmd}</span>
-              <span class="suggestion-desc">{s.desc}</span>
-            </button>
+            <button class="suggestion" on:click={() => useSuggestion(s)}>{s}</button>
           {/each}
         </div>
       </div>
-    {:else if filteredHistory.length === 0 && consoleFilter.trim()}
-      <p class="text-muted" style="padding: 16px; font-size: 12px; text-align: center;">
-        No command outputs matching "{consoleFilter}"
-      </p>
     {/if}
 
-    {#each filteredHistory as entry (entry.timestamp)}
-      <div class="history-entry">
-        <div class="entry-command">
-          <span class="prompt">redis&gt;</span>
+    {#each entries as entry (entry.id)}
+      <div class="entry">
+        <div class="cmd">
+          <span class="prompt">›</span>
           <span class="cmd-text">{entry.command}</span>
+          <span class="time">{entry.ms < 1 ? '<1' : Math.round(entry.ms)} ms</span>
         </div>
-        <pre class="entry-result" class:error={entry.isError}>{entry.result}</pre>
+        <pre class="result" class:error={entry.isError}>{entry.result}</pre>
       </div>
     {/each}
 
     {#if executing}
-      <div class="executing">
-        <span class="animate-spin" style="display: flex;"><Icons name="refresh" size={13} /></span>
-        <span>Executing...</span>
-      </div>
+      <div class="running"><span class="animate-spin"><Icons name="refresh" size={12} /></span> running…</div>
     {/if}
   </div>
 
-  <div class="console-input">
-    <span class="prompt-input">redis&gt;</span>
+  {#if pendingDanger}
+    <div class="danger">
+      <Icons name="alert" size={13} />
+      <span><strong>{pendingDanger.split(/\s+/)[0].toUpperCase()}</strong> can be destructive or block the server on <strong>{connName}</strong>. Press <kbd>Enter</kbd> again to run, <kbd>Esc</kbd> to cancel.</span>
+    </div>
+  {/if}
+
+  <div class="input-row" style="--conn: {colorVar(color)}">
+    <span class="conn-label" title={tab?.url}>{connName}</span>
+    <span class="prompt">›</span>
     <input
-      class="input cmd-input"
+      bind:this={inputEl}
       bind:value={inputValue}
       on:keydown={handleKeyDown}
-      placeholder="Type a Redis command..."
+      placeholder="Type a command…"
       disabled={executing}
+      spellcheck="false"
+      autocomplete="off"
     />
-    <button class="btn btn-sm btn-primary" on:click={executeCommand} disabled={executing || !inputValue.trim()} title="Execute command (Enter)">
-      <Icons name="play" size={11} />
-    </button>
+    {#if entries.length > 0}
+      <button class="icon-btn" on:click={() => (entries = [])} title="Clear output (Ctrl+L)"><Icons name="trash" size={12} /></button>
+    {/if}
   </div>
 </div>
 
@@ -177,153 +184,95 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    overflow: hidden;
+    min-height: 0;
+    background: var(--bg-app);
+    font-family: var(--font-mono);
   }
-  .console-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--gap-sm) var(--gap-md);
-    border-bottom: 1px solid var(--border-primary);
-  }
-  .console-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-  }
-  .console-filter-wrap {
-    position: relative;
-    display: flex;
-    align-items: center;
-  }
-  .console-filter-input {
-    width: 170px;
-    height: 26px;
-    font-size: 11px;
-    padding-right: 22px;
-    background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-  }
-  .clear-mini-btn {
-    position: absolute;
-    right: 4px;
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    font-size: 10px;
-    cursor: pointer;
-    padding: 2px 4px;
-  }
-  .clear-mini-btn:hover {
-    color: var(--text-primary);
-  }
-  .console-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .console-output {
+  .output {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: var(--gap-md);
-    font-family: var(--font-mono);
+    padding: 12px 14px;
     font-size: 12px;
-    line-height: 1.5;
+    line-height: 1.55;
   }
-
-  .console-welcome {
-    padding: var(--gap-md) 0;
-  }
-  .console-welcome p {
-    margin-bottom: var(--gap-md);
-    font-family: var(--font-sans);
-  }
-  .suggestions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--gap-xs);
-  }
+  .welcome { font-family: var(--font-sans); color: var(--text-secondary); font-size: 12.5px; }
+  .welcome .sub { margin-top: 4px; font-size: 11.5px; color: var(--text-muted); }
+  .suggestions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
   .suggestion {
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    border-radius: var(--radius-sm);
-    padding: 4px 8px;
-    cursor: pointer;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    display: flex;
-    gap: var(--gap-sm);
-    transition: all var(--transition-fast);
-    color: var(--text-primary);
-  }
-  .suggestion:hover {
-    border-color: var(--accent);
-    background: var(--bg-hover);
-  }
-  .suggestion-cmd { color: var(--accent); }
-  .suggestion-desc { color: var(--text-muted); font-family: var(--font-sans); }
-
-  .history-entry {
-    margin-bottom: var(--gap-md);
-  }
-  .entry-command {
-    display: flex;
-    gap: var(--gap-sm);
-    color: var(--text-primary);
-  }
-  .prompt, .prompt-input {
-    color: var(--success);
-    font-weight: 600;
-    user-select: none;
-    flex-shrink: 0;
-  }
-  .cmd-text {
-    color: var(--accent);
-  }
-  .entry-result {
-    margin: 2px 0 0 0;
-    padding: 0;
-    white-space: pre-wrap;
-    word-break: break-all;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel);
     color: var(--text-secondary);
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
   }
-  .entry-result.error {
-    color: var(--error);
-  }
+  .suggestion:hover { color: var(--text-primary); border-color: #40434c; }
 
-  .executing {
-    color: var(--text-muted);
-    font-family: var(--font-sans);
-    font-size: 12px;
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-  }
-
-  .console-input {
-    display: flex;
-    align-items: center;
-    gap: var(--gap-sm);
-    padding: var(--gap-sm) var(--gap-md);
-    border-top: 1px solid var(--border-primary);
-    background: var(--bg-tertiary);
-  }
-  .cmd-input {
-    flex: 1;
+  .entry { margin-bottom: 10px; }
+  .cmd { display: flex; gap: 8px; align-items: baseline; }
+  .prompt { color: var(--text-muted); user-select: none; }
+  .cmd-text { color: var(--accent-text); flex: 1; word-break: break-all; }
+  .time { font-size: 10.5px; color: var(--text-faint); user-select: none; }
+  .result {
+    margin: 2px 0 0 16px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--text-primary);
     font-family: var(--font-mono);
     font-size: 12px;
-    background: transparent;
-    border: none;
-    padding: var(--gap-xs) 0;
   }
-  .cmd-input:focus {
+  .result.error { color: #f08a83; }
+  .running { display: flex; align-items: center; gap: 6px; color: var(--text-muted); }
+
+  .danger {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    padding: 8px 14px;
+    background: var(--warning-weak);
+    color: var(--warning);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    border-top: 1px solid rgba(224, 164, 58, 0.3);
+  }
+  .danger :global(svg) { margin-top: 2px; }
+
+  .input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 8px 0 0;
+    border-top: 1px solid var(--border);
+    background: var(--bg-panel);
+  }
+  .conn-label {
+    align-self: stretch;
+    display: inline-flex;
+    align-items: center;
+    max-width: 160px;
+    padding: 0 10px;
+    border-left: 3px solid var(--conn);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-raised);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  input {
+    flex: 1;
+    min-width: 0;
+    border: none;
     outline: none;
-    box-shadow: none;
-    border: none;
+    background: none;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
   }
+  input::placeholder { color: var(--text-faint); }
 </style>

@@ -1,8 +1,12 @@
+use crate::redis_client::{RedisConnection, RedisState};
+use futures::StreamExt;
+use redis::aio::MultiplexedConnection;
+use redis::Script;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tauri::State;
-use redis::AsyncCommands;
-use crate::redis_client::{RedisState, RedisConnection};
 
 #[derive(Serialize)]
 pub struct ScanResult {
@@ -22,7 +26,10 @@ pub struct KeyDetail {
     pub key_type: String,
     pub ttl: i64,
     pub value: KeyValue,
+    /// Total size: bytes for strings, element count for collections.
     pub size: usize,
+    /// True when only part of the value was loaded (large string / collection).
+    pub truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -48,313 +55,373 @@ pub struct ZSetMember {
     pub score: f64,
 }
 
+// ─── Tunables ────────────────────────────────────────────────────────────────
+
+/// Elements loaded per collection unless the UI asks for more.
+const DEFAULT_DETAIL_LIMIT: usize = 500;
+const MAX_DETAIL_LIMIT: usize = 20_000;
+/// Strings bigger than this are loaded partially (GETRANGE) and shown read-only.
+const MAX_STRING_BYTES: usize = 1024 * 1024;
+
+/// Keys examined per SCAN step inside one Lua call, and steps per call.
+/// 1000 × 10 bounds each atomic script to ~10k keys (a few ms of server time),
+/// so a big search never stalls a production instance.
+const LUA_SCAN_COUNT: u64 = 1000;
+const LUA_SCAN_STEPS: u64 = 10;
+/// COUNT used by the non-Lua fallback.
+const NATIVE_SCAN_COUNT: u64 = 2000;
+/// Wall-clock budget for one scan_keys request per node; the cursor is returned
+/// so the UI can continue.
+const SCAN_TIME_BUDGET: Duration = Duration::from_millis(1500);
+
+// ─── Lua scripts (sent once, then called by SHA) ────────────────────────────
+
 const LUA_SCAN: &str = r#"
 local cur = ARGV[1]
 local pat = ARGV[2]
-local target = tonumber(ARGV[3]) or 500
-local hint = tonumber(ARGV[4]) or 10000
-local max_iter = tonumber(ARGV[5]) or 60
-local filter_type = ARGV[6] or ''
-local keys = {}
-local types = {}
-local seen = {}
+local target = tonumber(ARGV[3])
+local hint = tonumber(ARGV[4])
+local max_iter = tonumber(ARGV[5])
+local filter_type = ARGV[6]
+local keys, types = {}, {}
 local iter = 0
-
+local try_typed = filter_type ~= ''
 repeat
     iter = iter + 1
-    local res
-    local used_scan_type = false
-    if filter_type ~= '' then
+    local res, typed = nil, false
+    if try_typed then
         local ok, r = pcall(redis.call, 'SCAN', cur, 'MATCH', pat, 'COUNT', hint, 'TYPE', filter_type)
-        if ok then
-            res = r
-            used_scan_type = true
-        else
-            res = redis.call('SCAN', cur, 'MATCH', pat, 'COUNT', hint)
-        end
-    else
+        if ok then res, typed = r, true else try_typed = false end
+    end
+    if not res then
         res = redis.call('SCAN', cur, 'MATCH', pat, 'COUNT', hint)
     end
     cur = tostring(res[1])
     local batch = res[2]
+    -- never stop mid-batch: the cursor has already moved past these keys
     for i = 1, #batch do
         local k = batch[i]
-        if not seen[k] then
-            seen[k] = true
-            local ts
-            if used_scan_type then
-                ts = filter_type
-            else
-                local t = redis.call('TYPE', k)
-                ts = (type(t) == 'table' and (t.ok or t[1])) or tostring(t)
-            end
-            if filter_type == '' or ts == filter_type then
-                table.insert(keys, k)
-                table.insert(types, ts)
-                if #keys >= target then
-                    break
-                end
-            end
+        local ts
+        if typed then
+            ts = filter_type
+        else
+            local t = redis.call('TYPE', k)
+            ts = (type(t) == 'table' and (t.ok or t[1])) or tostring(t)
+        end
+        if filter_type == '' or ts == filter_type then
+            keys[#keys + 1] = k
+            types[#types + 1] = ts
         end
     end
 until cur == '0' or #keys >= target or iter >= max_iter
-
 return {cur, keys, types}
 "#;
 
 const LUA_KEY_DETAIL: &str = r#"
 local key = KEYS[1]
-local limit = tonumber(ARGV[1]) or 500
+local limit = tonumber(ARGV[1])
+local max_str = tonumber(ARGV[2])
 local t = redis.call('TYPE', key)
 local ktype = (type(t) == 'table' and (t.ok or t[1])) or tostring(t)
 if ktype == 'none' then
-    return {'none', -2, 0, {}}
+    return {'none', -2, 0, {}, 0}
 end
 local ttl = redis.call('TTL', key)
 if ktype == 'string' then
-    local val = redis.call('GET', key)
-    local size = val and #val or 0
-    return {'string', ttl, size, {val or ''}}
+    local size = redis.call('STRLEN', key)
+    if size > max_str then
+        return {'string', ttl, size, {redis.call('GETRANGE', key, 0, max_str - 1)}, 1}
+    end
+    return {'string', ttl, size, {redis.call('GET', key) or ''}, 0}
 elseif ktype == 'hash' then
     local size = redis.call('HLEN', key)
-    local raw = {}
-    if size > 0 then
-        if size <= limit then
-            raw = redis.call('HGETALL', key)
-        else
-            raw = redis.call('HSCAN', key, '0', 'COUNT', limit)[2]
-        end
+    if size <= limit then
+        return {'hash', ttl, size, redis.call('HGETALL', key), 0}
     end
-    return {'hash', ttl, size, raw}
+    return {'hash', ttl, size, redis.call('HSCAN', key, '0', 'COUNT', limit)[2], 1}
 elseif ktype == 'list' then
     local size = redis.call('LLEN', key)
-    local raw = {}
-    if size > 0 then
-        raw = redis.call('LRANGE', key, 0, limit - 1)
-    end
-    return {'list', ttl, size, raw}
+    return {'list', ttl, size, redis.call('LRANGE', key, 0, limit - 1), size > limit and 1 or 0}
 elseif ktype == 'set' then
     local size = redis.call('SCARD', key)
-    local raw = {}
-    if size > 0 then
-        if size <= limit then
-            raw = redis.call('SMEMBERS', key)
-        else
-            raw = redis.call('SSCAN', key, '0', 'COUNT', limit)[2]
-        end
+    if size <= limit then
+        return {'set', ttl, size, redis.call('SMEMBERS', key), 0}
     end
-    return {'set', ttl, size, raw}
+    return {'set', ttl, size, redis.call('SSCAN', key, '0', 'COUNT', limit)[2], 1}
 elseif ktype == 'zset' then
     local size = redis.call('ZCARD', key)
-    local raw = {}
-    if size > 0 then
-        raw = redis.call('ZRANGE', key, 0, limit - 1, 'WITHSCORES')
-    end
-    return {'zset', ttl, size, raw}
-else
-    return {ktype, ttl, 0, {}}
+    return {'zset', ttl, size, redis.call('ZRANGE', key, 0, limit - 1, 'WITHSCORES'), size > limit and 1 or 0}
 end
+return {ktype, ttl, 0, {}, 0}
 "#;
+
+fn scan_script() -> &'static Script {
+    static S: OnceLock<Script> = OnceLock::new();
+    S.get_or_init(|| Script::new(LUA_SCAN))
+}
+
+fn detail_script() -> &'static Script {
+    static S: OnceLock<Script> = OnceLock::new();
+    S.get_or_init(|| Script::new(LUA_KEY_DETAIL))
+}
+
+fn e2s(e: redis::RedisError) -> String {
+    e.to_string()
+}
 
 fn bytes_to_str(b: Vec<u8>) -> String {
     match String::from_utf8(b) {
         Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(&err.into_bytes()).to_string(),
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     }
 }
 
-async fn get_key_detail_lua<C: redis::aio::ConnectionLike>(
-    con: &mut C,
-    key: &str,
-) -> Result<KeyDetail, String> {
-    let (key_type, ttl, size, raw_items): (String, i64, usize, Vec<Vec<u8>>) = redis::cmd("EVAL")
-        .arg(LUA_KEY_DETAIL)
-        .arg(1)
-        .arg(key)
-        .arg(500)
-        .query_async(con)
-        .await
-        .map_err(|e| e.to_string())?;
+/// Errors after which retrying the same request makes no sense.
+fn is_connection_error(e: &redis::RedisError) -> bool {
+    e.is_io_error() || e.is_timeout() || e.is_connection_dropped() || e.is_connection_refusal()
+}
 
+// ─── Key detail ─────────────────────────────────────────────────────────────
+
+fn build_detail(
+    key: &str,
+    key_type: String,
+    ttl: i64,
+    size: usize,
+    raw: Vec<Vec<u8>>,
+    truncated: bool,
+) -> KeyDetail {
+    let pairs = |raw: Vec<Vec<u8>>| {
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let mut it = raw.into_iter();
+        while let (Some(a), Some(b)) = (it.next(), it.next()) {
+            out.push((bytes_to_str(a), bytes_to_str(b)));
+        }
+        out
+    };
+    let value = match key_type.as_str() {
+        "string" => KeyValue::String(raw.into_iter().next().map(bytes_to_str).unwrap_or_default()),
+        "hash" => KeyValue::Hash(pairs(raw).into_iter().map(|(field, value)| HashField { field, value }).collect()),
+        "list" => KeyValue::List(raw.into_iter().map(bytes_to_str).collect()),
+        "set" => KeyValue::Set(raw.into_iter().map(bytes_to_str).collect()),
+        "zset" => KeyValue::ZSet(
+            pairs(raw)
+                .into_iter()
+                .map(|(member, s)| ZSetMember { member, score: s.parse().unwrap_or(0.0) })
+                .collect(),
+        ),
+        other => KeyValue::Unknown(format!("Viewing '{}' keys is not supported yet. Use the CLI console.", other)),
+    };
+    KeyDetail { key: key.to_string(), key_type, ttl, value, size, truncated }
+}
+
+/// Plain-command fallback for servers where scripting is disabled.
+async fn key_detail_fallback(conn: &RedisConnection, key: &str, limit: usize) -> Result<KeyDetail, String> {
+    let mut pipe = redis::pipe();
+    pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
+    let (key_type, ttl): (String, i64) = conn.query_pipe(&pipe).await.map_err(e2s)?;
     if key_type == "none" {
         return Err(format!("Key '{}' does not exist or has expired", key));
     }
-
-    let value = match key_type.as_str() {
+    let q = |name: &str| {
+        let mut c = redis::cmd(name);
+        c.arg(key);
+        c
+    };
+    let (size, raw, truncated): (usize, Vec<Vec<u8>>, bool) = match key_type.as_str() {
         "string" => {
-            let val_str = raw_items
-                .into_iter()
-                .next()
-                .map(bytes_to_str)
-                .unwrap_or_default();
-            KeyValue::String(val_str)
+            let size: usize = conn.query(&q("STRLEN")).await.map_err(e2s)?;
+            if size > MAX_STRING_BYTES {
+                let v: Vec<u8> = conn
+                    .query(q("GETRANGE").arg(0).arg(MAX_STRING_BYTES - 1))
+                    .await
+                    .map_err(e2s)?;
+                (size, vec![v], true)
+            } else {
+                let v: Vec<u8> = conn.query(&q("GET")).await.map_err(e2s)?;
+                (size, vec![v], false)
+            }
         }
         "hash" => {
-            let mut fields = Vec::with_capacity(raw_items.len() / 2);
-            let mut iter = raw_items.into_iter();
-            while let (Some(f), Some(v)) = (iter.next(), iter.next()) {
-                fields.push(HashField {
-                    field: bytes_to_str(f),
-                    value: bytes_to_str(v),
-                });
+            let size: usize = conn.query(&q("HLEN")).await.map_err(e2s)?;
+            if size <= limit {
+                (size, conn.query(&q("HGETALL")).await.map_err(e2s)?, false)
+            } else {
+                let (_c, v): (String, Vec<Vec<u8>>) =
+                    conn.query(q("HSCAN").arg(0).arg("COUNT").arg(limit)).await.map_err(e2s)?;
+                (size, v, true)
             }
-            KeyValue::Hash(fields)
         }
         "list" => {
-            let items = raw_items.into_iter().map(bytes_to_str).collect();
-            KeyValue::List(items)
+            let size: usize = conn.query(&q("LLEN")).await.map_err(e2s)?;
+            let v = conn.query(q("LRANGE").arg(0).arg(limit as i64 - 1)).await.map_err(e2s)?;
+            (size, v, size > limit)
         }
         "set" => {
-            let members = raw_items.into_iter().map(bytes_to_str).collect();
-            KeyValue::Set(members)
+            let size: usize = conn.query(&q("SCARD")).await.map_err(e2s)?;
+            if size <= limit {
+                (size, conn.query(&q("SMEMBERS")).await.map_err(e2s)?, false)
+            } else {
+                let (_c, v): (String, Vec<Vec<u8>>) =
+                    conn.query(q("SSCAN").arg(0).arg("COUNT").arg(limit)).await.map_err(e2s)?;
+                (size, v, true)
+            }
         }
         "zset" => {
-            let mut zset = Vec::with_capacity(raw_items.len() / 2);
-            let mut iter = raw_items.into_iter();
-            while let (Some(m), Some(s)) = (iter.next(), iter.next()) {
-                let score = bytes_to_str(s).parse::<f64>().unwrap_or(0.0);
-                zset.push(ZSetMember {
-                    member: bytes_to_str(m),
-                    score,
-                });
-            }
-            KeyValue::ZSet(zset)
+            let size: usize = conn.query(&q("ZCARD")).await.map_err(e2s)?;
+            let v = conn
+                .query(q("ZRANGE").arg(0).arg(limit as i64 - 1).arg("WITHSCORES"))
+                .await
+                .map_err(e2s)?;
+            (size, v, size > limit)
         }
-        _ => KeyValue::Unknown(format!("Unsupported type: {}", key_type)),
+        _ => (0, Vec::new(), false),
     };
-
-    Ok(KeyDetail {
-        key: key.to_string(),
-        key_type,
-        ttl,
-        value,
-        size,
-    })
+    Ok(build_detail(key, key_type, ttl, size, raw, truncated))
 }
 
-async fn scan_node_lua(
-    con: &mut redis::aio::MultiplexedConnection,
+#[tauri::command]
+pub async fn get_key_detail(
+    state: State<'_, RedisState>,
+    key: String,
+    limit: Option<usize>,
+) -> Result<KeyDetail, String> {
+    let conn = state.get_active_connection().await?;
+    let limit = limit.unwrap_or(DEFAULT_DETAIL_LIMIT).clamp(1, MAX_DETAIL_LIMIT);
+
+    let res: redis::RedisResult<(String, i64, usize, Vec<Vec<u8>>, i64)> = conn
+        .invoke_script(detail_script(), &[&key], &[limit.to_string(), MAX_STRING_BYTES.to_string()])
+        .await;
+
+    match res {
+        Ok((key_type, _, _, _, _)) if key_type == "none" => {
+            Err(format!("Key '{}' does not exist or has expired", key))
+        }
+        Ok((key_type, ttl, size, raw, truncated)) => Ok(build_detail(&key, key_type, ttl, size, raw, truncated == 1)),
+        Err(e) if is_connection_error(&e) => Err(e.to_string()),
+        Err(_) => key_detail_fallback(&conn, &key, limit).await,
+    }
+}
+
+// ─── Scanning ───────────────────────────────────────────────────────────────
+
+/// One bounded Lua scan call. Returns (next_cursor, entries).
+async fn scan_step_lua(
+    con: &mut MultiplexedConnection,
     cursor: u64,
     pattern: &str,
     target: usize,
-    scan_hint: u64,
-    max_iter: usize,
     filter_type: &str,
-) -> Result<(u64, Vec<KeyEntry>), String> {
-    let (next_cur_str, raw_keys, raw_types): (String, Vec<String>, Vec<String>) = redis::cmd("EVAL")
-        .arg(LUA_SCAN)
-        .arg(0)
+) -> redis::RedisResult<(u64, Vec<KeyEntry>)> {
+    let (next, names, types): (String, Vec<String>, Vec<String>) = scan_script()
         .arg(cursor.to_string())
         .arg(pattern)
         .arg(target)
-        .arg(scan_hint)
-        .arg(max_iter)
+        .arg(LUA_SCAN_COUNT)
+        .arg(LUA_SCAN_STEPS)
         .arg(filter_type)
-        .query_async(con)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let next_cursor = next_cur_str.parse::<u64>().unwrap_or(0);
-    let entries = raw_keys
-        .into_iter()
-        .zip(raw_types)
-        .map(|(name, key_type)| KeyEntry { name, key_type })
-        .collect();
-
-    Ok((next_cursor, entries))
+        .invoke_async(con)
+        .await?;
+    let entries = names.into_iter().zip(types).map(|(name, key_type)| KeyEntry { name, key_type }).collect();
+    Ok((next.parse().unwrap_or(0), entries))
 }
 
-async fn scan_node_native(
-    con: &mut redis::aio::MultiplexedConnection,
+/// One native SCAN round + pipelined TYPE lookups.
+async fn scan_step_native(
+    con: &mut MultiplexedConnection,
+    cursor: u64,
+    pattern: &str,
+    filter_type: &str,
+    typed_scan: &mut bool,
+) -> Result<(u64, Vec<KeyEntry>), String> {
+    let base = || {
+        let mut c = redis::cmd("SCAN");
+        c.arg(cursor).arg("MATCH").arg(pattern).arg("COUNT").arg(NATIVE_SCAN_COUNT);
+        c
+    };
+
+    let (next, batch, typed): (u64, Vec<String>, bool) = if *typed_scan {
+        match base().arg("TYPE").arg(filter_type).query_async::<(u64, Vec<String>)>(con).await {
+            Ok((n, b)) => (n, b, true),
+            Err(e) if is_connection_error(&e) => return Err(e.to_string()),
+            Err(_) => {
+                *typed_scan = false; // Redis < 6: no SCAN ... TYPE
+                let (n, b) = base().query_async::<(u64, Vec<String>)>(con).await.map_err(e2s)?;
+                (n, b, false)
+            }
+        }
+    } else {
+        let (n, b) = base().query_async::<(u64, Vec<String>)>(con).await.map_err(e2s)?;
+        (n, b, false)
+    };
+
+    if typed {
+        let t = filter_type.to_string();
+        return Ok((next, batch.into_iter().map(|name| KeyEntry { name, key_type: t.clone() }).collect()));
+    }
+
+    let mut entries = Vec::with_capacity(batch.len());
+    for chunk in batch.chunks(500) {
+        let mut pipe = redis::pipe();
+        for k in chunk {
+            pipe.cmd("TYPE").arg(k);
+        }
+        let types: Vec<String> = pipe
+            .query_async(con)
+            .await
+            .unwrap_or_else(|_| vec!["unknown".to_string(); chunk.len()]);
+        for (name, key_type) in chunk.iter().cloned().zip(types) {
+            if filter_type.is_empty() || key_type == filter_type {
+                entries.push(KeyEntry { name, key_type });
+            }
+        }
+    }
+    Ok((next, entries))
+}
+
+/// Scan one node until `target` keys are found, the keyspace is exhausted,
+/// or the time budget is spent. Many short calls instead of one huge script
+/// keep the server responsive for other clients.
+async fn scan_node(
+    con: &mut MultiplexedConnection,
     cursor: u64,
     pattern: &str,
     target: usize,
-    scan_hint: u64,
-    max_iter: usize,
     filter_type: &str,
 ) -> Result<(u64, Vec<KeyEntry>), String> {
+    let deadline = Instant::now() + SCAN_TIME_BUDGET;
     let mut cur = cursor;
-    let mut raw_keys = Vec::new();
-    let mut seen = HashSet::new();
-    let mut iterations = 0;
+    let mut out: Vec<KeyEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut use_lua = true;
+    let mut typed_scan = !filter_type.is_empty();
 
     loop {
-        iterations += 1;
-        let mut cmd = redis::cmd("SCAN");
-        cmd.arg(cur).arg("MATCH").arg(pattern).arg("COUNT").arg(scan_hint);
-        if !filter_type.is_empty() {
-            cmd.arg("TYPE").arg(filter_type);
-        }
-
-        let (new_cur, batch): (u64, Vec<String>) = match cmd.query_async(con).await {
-            Ok(res) => res,
-            Err(_) if !filter_type.is_empty() => {
-                redis::cmd("SCAN")
-                    .arg(cur)
-                    .arg("MATCH")
-                    .arg(pattern)
-                    .arg("COUNT")
-                    .arg(scan_hint)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?
+        let remaining = target.saturating_sub(out.len()).max(1);
+        let step = if use_lua {
+            match scan_step_lua(con, cur, pattern, remaining, filter_type).await {
+                Ok(r) => r,
+                Err(e) if is_connection_error(&e) => return Err(e.to_string()),
+                Err(_) => {
+                    use_lua = false; // scripting disabled / NOPERM: fall back
+                    continue;
+                }
             }
-            Err(e) => return Err(e.to_string()),
+        } else {
+            scan_step_native(con, cur, pattern, filter_type, &mut typed_scan).await?
         };
 
-        for k in batch {
-            if seen.insert(k.clone()) {
-                raw_keys.push(k);
+        cur = step.0;
+        for entry in step.1 {
+            if seen.insert(entry.name.clone()) {
+                out.push(entry);
             }
         }
-
-        cur = new_cur;
-
-        if cur == 0 || raw_keys.len() >= target || iterations >= max_iter {
+        if cur == 0 || out.len() >= target || Instant::now() >= deadline {
             break;
         }
     }
-
-    let mut entries = Vec::with_capacity(raw_keys.len());
-    if !raw_keys.is_empty() {
-        for chunk in raw_keys.chunks(500) {
-            let mut pipe = redis::pipe();
-            for key in chunk {
-                pipe.cmd("TYPE").arg(key);
-            }
-            let types: Vec<String> = pipe
-                .query_async(con)
-                .await
-                .unwrap_or_else(|_| vec!["unknown".to_string(); chunk.len()]);
-
-            for (name, key_type) in chunk.iter().cloned().zip(types) {
-                if filter_type.is_empty() || key_type == filter_type {
-                    entries.push(KeyEntry { name, key_type });
-                }
-            }
-        }
-    }
-
-    Ok((cur, entries))
-}
-
-async fn scan_single_node(
-    con: &mut redis::aio::MultiplexedConnection,
-    cursor: u64,
-    pattern: &str,
-    target: usize,
-    scan_hint: u64,
-    max_iter: usize,
-    filter_type: &str,
-) -> Result<(u64, Vec<KeyEntry>), String> {
-    // Try ultra-fast server-side Lua scan first (1 network round-trip instead of 60)
-    match scan_node_lua(con, cursor, pattern, target, scan_hint, max_iter, filter_type).await {
-        Ok(res) => Ok(res),
-        Err(_) => {
-            // Graceful fallback to native SCAN pipeline
-            scan_node_native(con, cursor, pattern, target, scan_hint, max_iter, filter_type).await
-        }
-    }
+    Ok((cur, out))
 }
 
 #[tauri::command]
@@ -366,131 +433,86 @@ pub async fn scan_keys(
     key_type: Option<String>,
 ) -> Result<ScanResult, String> {
     let pattern = if pattern.trim().is_empty() { "*".to_string() } else { pattern };
-    let filter_type = key_type
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
+    let filter_type = key_type.unwrap_or_default().trim().to_lowercase();
     let filter_type = if filter_type == "all" { String::new() } else { filter_type };
-    let is_first_run = cursor == "0" || cursor.trim().is_empty();
+    let is_first_run = cursor.trim().is_empty() || cursor == "0";
+    let target = count.clamp(100, 10_000) as usize;
 
-    // Fast path: if pattern has no wildcards (* or ?), perform instant O(1) lookup
-    if is_first_run && !pattern.contains('*') && !pattern.contains('?') {
-        if let Ok(conn) = state.get_active_connection().await {
-            let type_check: Result<String, _> = match conn {
-                RedisConnection::Standalone(mut con) => {
-                    redis::cmd("TYPE").arg(&pattern).query_async(&mut con).await
-                }
-                RedisConnection::Cluster { mut cluster, .. } => {
-                    redis::cmd("TYPE").arg(&pattern).query_async(&mut cluster).await
-                }
-            };
-            if let Ok(ktype) = type_check {
-                if ktype != "none" && (filter_type.is_empty() || ktype == filter_type) {
-                    return Ok(ScanResult {
-                        cursor: "0".to_string(),
-                        keys: vec![KeyEntry {
-                            name: pattern,
-                            key_type: ktype,
-                        }],
-                    });
-                }
-            }
-        }
+    // Exact key name (no glob characters): single O(1) lookup.
+    if is_first_run && !pattern.contains(['*', '?', '[']) {
+        let conn = state.get_active_connection().await?;
+        let ktype: String = conn.query(redis::cmd("TYPE").arg(&pattern)).await.map_err(e2s)?;
+        let keys = if ktype != "none" && (filter_type.is_empty() || ktype == filter_type) {
+            vec![KeyEntry { name: pattern, key_type: ktype }]
+        } else {
+            Vec::new()
+        };
+        return Ok(ScanResult { cursor: "0".to_string(), keys });
     }
 
     let master_conns = state.get_master_connections().await?;
 
     if master_conns.len() <= 1 {
-        // Standalone or single node
-        let mut con = master_conns.into_iter().next().map(|(_, c)| c).ok_or("No connection")?;
+        let (_, mut con) = master_conns.into_iter().next().ok_or("No connection")?;
         let cur: u64 = cursor.parse().unwrap_or(0);
-        let target = count.max(500) as usize;
-        let scan_hint = 10000u64.max(count * 5);
+        let (next, keys) = scan_node(&mut con, cur, &pattern, target, &filter_type).await?;
+        return Ok(ScanResult { cursor: next.to_string(), keys });
+    }
 
-        let (next_cursor, entries) = scan_single_node(&mut con, cur, &pattern, target, scan_hint, 60, &filter_type).await?;
-
-        Ok(ScanResult {
-            cursor: next_cursor.to_string(),
-            keys: entries,
-        })
-    } else {
-        // Cluster: parse compound cursor "node0:cur0;node1:cur1..." and query master nodes concurrently
-        let num_nodes = master_conns.len();
-        let mut node_cursors: Vec<u64> = vec![0; num_nodes];
-
-        if !is_first_run {
-            for part in cursor.split(';') {
-                let kv: Vec<&str> = part.split(':').collect();
-                if kv.len() == 2 {
-                    if let (Ok(idx), Ok(c)) = (kv[0].parse::<usize>(), kv[1].parse::<u64>()) {
-                        if idx < num_nodes {
-                            node_cursors[idx] = c;
-                        }
+    // Cluster: compound cursor "idx:cur;idx:cur…", nodes scanned concurrently.
+    let num_nodes = master_conns.len();
+    let mut node_cursors: Vec<u64> = vec![0; num_nodes];
+    if !is_first_run {
+        for part in cursor.split(';') {
+            if let Some((i, c)) = part.split_once(':') {
+                if let (Ok(i), Ok(c)) = (i.parse::<usize>(), c.parse::<u64>()) {
+                    if i < num_nodes {
+                        node_cursors[i] = c;
                     }
                 }
             }
         }
-
-        let target_total = count.max(500) as usize;
-        let per_node_target = (target_total / num_nodes).max(100);
-        let scan_hint = 10000u64.max((count * 5) / (num_nodes as u64));
-
-        let mut node_tasks = Vec::with_capacity(num_nodes);
-        for (idx, (_addr, mut con)) in master_conns.into_iter().enumerate() {
-            let cur = node_cursors[idx];
-            let pat = pattern.clone();
-            let ft = filter_type.clone();
-            node_tasks.push(async move {
-                if !is_first_run && cur == 0 {
-                    return (idx, 0u64, Vec::new(), false);
-                }
-                match scan_single_node(&mut con, cur, &pat, per_node_target, scan_hint, 60, &ft).await {
-                    Ok((next_cur, entries)) => (idx, next_cur, entries, false),
-                    Err(_) => (idx, cur, Vec::new(), true),
-                }
-            });
-        }
-
-        // Parallel scan across all master nodes
-        let results = futures::future::join_all(node_tasks).await;
-
-        let mut all_entries = Vec::new();
-        let mut seen = HashSet::new();
-        let mut had_node_err = false;
-
-        for (idx, next_cur, entries, is_err) in results {
-            if is_err {
-                had_node_err = true;
-            }
-            node_cursors[idx] = next_cur;
-            for entry in entries {
-                if seen.insert(entry.name.clone()) {
-                    all_entries.push(entry);
-                }
-            }
-        }
-
-        if had_node_err {
-            state.invalidate_master_connections().await;
-        }
-
-        let all_done = node_cursors.iter().all(|&c| c == 0);
-        let next_cursor = if all_done {
-            "0".to_string()
-        } else {
-            node_cursors
-                .iter()
-                .enumerate()
-                .map(|(i, c)| format!("{}:{}", i, c))
-                .collect::<Vec<_>>()
-                .join(";")
-        };
-
-        Ok(ScanResult {
-            cursor: next_cursor,
-            keys: all_entries,
-        })
     }
+    let per_node_target = (target / num_nodes).max(100);
+
+    let tasks = master_conns.into_iter().enumerate().map(|(idx, (_addr, mut con))| {
+        let cur = node_cursors[idx];
+        let pat = pattern.clone();
+        let ft = filter_type.clone();
+        async move {
+            if !is_first_run && cur == 0 {
+                return (idx, Ok((0u64, Vec::new())));
+            }
+            (idx, scan_node(&mut con, cur, &pat, per_node_target, &ft).await)
+        }
+    });
+    let results = futures::future::join_all(tasks).await;
+
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut errors = Vec::new();
+    for (idx, res) in results {
+        match res {
+            Ok((next, entries)) => {
+                node_cursors[idx] = next;
+                keys.extend(entries.into_iter().filter(|e| seen.insert(e.name.clone())));
+            }
+            Err(e) => errors.push(e), // keep the node's previous cursor so it can be retried
+        }
+    }
+    if !errors.is_empty() {
+        state.invalidate_master_connections().await;
+        if keys.is_empty() {
+            return Err(errors.remove(0));
+        }
+    }
+
+    let next_cursor = if node_cursors.iter().all(|&c| c == 0) && errors.is_empty() {
+        "0".to_string()
+    } else {
+        node_cursors.iter().enumerate().map(|(i, c)| format!("{}:{}", i, c)).collect::<Vec<_>>().join(";")
+    };
+    Ok(ScanResult { cursor: next_cursor, keys })
 }
 
 #[tauri::command]
@@ -503,285 +525,15 @@ pub async fn search_keys(
     scan_keys(state, pattern, "0".to_string(), max_results.unwrap_or(1000), key_type).await
 }
 
+// ─── Mutations ──────────────────────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn get_key_detail(
-    state: State<'_, RedisState>,
-    key: String,
-) -> Result<KeyDetail, String> {
+async fn exec(state: &State<'_, RedisState>, cmd: &redis::Cmd) -> Result<redis::Value, String> {
     let conn = state.get_active_connection().await?;
-
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            match get_key_detail_lua(&mut con, &key).await {
-                Ok(detail) => Ok(detail),
-                Err(e) if e.contains("does not exist") => Err(e),
-                Err(_) => get_key_detail_impl(&mut con, &key).await,
-            }
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            match get_key_detail_lua(&mut cluster, &key).await {
-                Ok(detail) => Ok(detail),
-                Err(e) if e.contains("does not exist") => Err(e),
-                Err(_) => get_key_detail_cluster(&mut cluster, &key).await,
-            }
-        }
-    }
+    conn.query::<redis::Value>(cmd).await.map_err(e2s)
 }
 
-async fn get_key_detail_impl(
-    con: &mut redis::aio::MultiplexedConnection,
-    key: &str,
-) -> Result<KeyDetail, String> {
-    let mut pipe = redis::pipe();
-    pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
-    let (key_type, ttl): (String, i64) = pipe
-        .query_async(con)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if key_type == "none" {
-        return Err(format!("Key '{}' does not exist or has expired", key));
-    }
-
-    let (value, size) = match key_type.as_str() {
-        "string" => {
-            let raw: Vec<u8> = con.get(key).await.map_err(|e| e.to_string())?;
-            let s = raw.len();
-            (KeyValue::String(bytes_to_str(raw)), s)
-        }
-        "hash" => {
-            let s: usize = con.hlen(key).await.map_err(|e| e.to_string())?;
-            let raw_map: Vec<(Vec<u8>, Vec<u8>)> = if s <= 500 {
-                con.hgetall(key).await.map_err(|e| e.to_string())?
-            } else {
-                let (_cur, flat): (u64, Vec<Vec<u8>>) = redis::cmd("HSCAN")
-                    .arg(key)
-                    .arg(0)
-                    .arg("COUNT")
-                    .arg(500)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut pairs = Vec::with_capacity(flat.len() / 2);
-                let mut iter = flat.into_iter();
-                while let (Some(f), Some(v)) = (iter.next(), iter.next()) {
-                    pairs.push((f, v));
-                }
-                pairs
-            };
-            let fields: Vec<HashField> = raw_map
-                .into_iter()
-                .map(|(f, v)| HashField {
-                    field: bytes_to_str(f),
-                    value: bytes_to_str(v),
-                })
-                .collect();
-            (KeyValue::Hash(fields), s)
-        }
-        "list" => {
-            let len: isize = con.llen(key).await.map_err(|e| e.to_string())?;
-            let limit = std::cmp::min(len, 500);
-            let items: Vec<String> = if limit > 0 {
-                let raw_items: Vec<Vec<u8>> = con.lrange(key, 0, limit - 1).await.map_err(|e| e.to_string())?;
-                raw_items.into_iter().map(bytes_to_str).collect()
-            } else {
-                Vec::new()
-            };
-            (KeyValue::List(items), len as usize)
-        }
-        "set" => {
-            let s: usize = con.scard(key).await.map_err(|e| e.to_string())?;
-            let raw_members: Vec<Vec<u8>> = if s <= 500 {
-                con.smembers(key).await.map_err(|e| e.to_string())?
-            } else {
-                let (_cur, items): (u64, Vec<Vec<u8>>) = redis::cmd("SSCAN")
-                    .arg(key)
-                    .arg(0)
-                    .arg("COUNT")
-                    .arg(500)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                items
-            };
-            let members: Vec<String> = raw_members.into_iter().map(bytes_to_str).collect();
-            (KeyValue::Set(members), s)
-        }
-        "zset" => {
-            let members: Vec<(Vec<u8>, f64)> = con
-                .zrange_withscores(key, 0isize, 499isize)
-                .await
-                .map_err(|e| e.to_string())?;
-            let total: usize = con.zcard(key).await.map_err(|e| e.to_string())?;
-            let zset: Vec<ZSetMember> = members
-                .into_iter()
-                .map(|(m, s)| ZSetMember {
-                    member: bytes_to_str(m),
-                    score: s,
-                })
-                .collect();
-            (KeyValue::ZSet(zset), total)
-        }
-        _ => (KeyValue::Unknown(format!("Unsupported type: {}", key_type)), 0),
-    };
-
-    Ok(KeyDetail {
-        key: key.to_string(),
-        key_type,
-        ttl,
-        value,
-        size,
-    })
-}
-
-async fn get_key_detail_cluster(
-    con: &mut redis::cluster_async::ClusterConnection,
-    key: &str,
-) -> Result<KeyDetail, String> {
-    let key_type: String = redis::cmd("TYPE")
-        .arg(key)
-        .query_async(con)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if key_type == "none" {
-        return Err(format!("Key '{}' does not exist or has expired", key));
-    }
-
-    let ttl: i64 = redis::cmd("TTL")
-        .arg(key)
-        .query_async(con)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let (value, size) = match key_type.as_str() {
-        "string" => {
-            let raw: Vec<u8> = redis::cmd("GET")
-                .arg(key)
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let s = raw.len();
-            (KeyValue::String(bytes_to_str(raw)), s)
-        }
-        "hash" => {
-            let s: usize = redis::cmd("HLEN")
-                .arg(key)
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let raw_map: Vec<(Vec<u8>, Vec<u8>)> = if s <= 500 {
-                redis::cmd("HGETALL")
-                    .arg(key)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?
-            } else {
-                let (_cur, flat): (u64, Vec<Vec<u8>>) = redis::cmd("HSCAN")
-                    .arg(key)
-                    .arg(0)
-                    .arg("COUNT")
-                    .arg(500)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut pairs = Vec::with_capacity(flat.len() / 2);
-                let mut iter = flat.into_iter();
-                while let (Some(f), Some(v)) = (iter.next(), iter.next()) {
-                    pairs.push((f, v));
-                }
-                pairs
-            };
-            let fields: Vec<HashField> = raw_map
-                .into_iter()
-                .map(|(f, v)| HashField {
-                    field: bytes_to_str(f),
-                    value: bytes_to_str(v),
-                })
-                .collect();
-            (KeyValue::Hash(fields), s)
-        }
-        "list" => {
-            let len: i64 = redis::cmd("LLEN")
-                .arg(key)
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let limit = std::cmp::min(len, 500);
-            let items: Vec<String> = if limit > 0 {
-                let raw_items: Vec<Vec<u8>> = redis::cmd("LRANGE")
-                    .arg(key)
-                    .arg(0)
-                    .arg(limit - 1)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                raw_items.into_iter().map(bytes_to_str).collect()
-            } else {
-                Vec::new()
-            };
-            (KeyValue::List(items), len as usize)
-        }
-        "set" => {
-            let s: usize = redis::cmd("SCARD")
-                .arg(key)
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let raw_members: Vec<Vec<u8>> = if s <= 500 {
-                redis::cmd("SMEMBERS")
-                    .arg(key)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?
-            } else {
-                let (_cur, items): (u64, Vec<Vec<u8>>) = redis::cmd("SSCAN")
-                    .arg(key)
-                    .arg(0)
-                    .arg("COUNT")
-                    .arg(500)
-                    .query_async(con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                items
-            };
-            let members: Vec<String> = raw_members.into_iter().map(bytes_to_str).collect();
-            (KeyValue::Set(members), s)
-        }
-        "zset" => {
-            let members: Vec<(Vec<u8>, f64)> = redis::cmd("ZRANGE")
-                .arg(key)
-                .arg(0)
-                .arg(499)
-                .arg("WITHSCORES")
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let total: i64 = redis::cmd("ZCARD")
-                .arg(key)
-                .query_async(con)
-                .await
-                .map_err(|e| e.to_string())?;
-            let zset: Vec<ZSetMember> = members
-                .into_iter()
-                .map(|(m, s)| ZSetMember {
-                    member: bytes_to_str(m),
-                    score: s,
-                })
-                .collect();
-            (KeyValue::ZSet(zset), total as usize)
-        }
-        _ => (KeyValue::Unknown(format!("Unsupported type: {}", key_type)), 0),
-    };
-
-    Ok(KeyDetail {
-        key: key.to_string(),
-        key_type,
-        ttl,
-        value,
-        size,
-    })
+fn int_of(v: redis::Value) -> u64 {
+    redis::from_redis_value::<u64>(&v).unwrap_or(0)
 }
 
 #[tauri::command]
@@ -791,37 +543,12 @@ pub async fn set_key_value(
     value: String,
     ttl: Option<i64>,
 ) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = con.set(&key, &value).await.map_err(|e| e.to_string())?;
-            if let Some(t) = ttl {
-                if t > 0 {
-                    let _: () = con.expire(&key, t).await.map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("SET")
-                .arg(&key)
-                .arg(&value)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(t) = ttl {
-                if t > 0 {
-                    let _: () = redis::cmd("EXPIRE")
-                        .arg(&key)
-                        .arg(t)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+    let mut cmd = redis::cmd("SET");
+    cmd.arg(&key).arg(&value);
+    if let Some(t) = ttl.filter(|t| *t > 0) {
+        cmd.arg("EX").arg(t); // one atomic round-trip instead of SET + EXPIRE
     }
-    Ok(())
+    exec(&state, &cmd).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -831,62 +558,61 @@ pub async fn set_hash_field(
     field: String,
     value: String,
 ) -> Result<(), String> {
+    exec(&state, redis::cmd("HSET").arg(&key).arg(&field).arg(&value)).await.map(|_| ())
+}
+
+/// Rename a hash field atomically (HSET new + HDEL old in MULTI).
+#[tauri::command]
+pub async fn rename_hash_field(
+    state: State<'_, RedisState>,
+    key: String,
+    old_field: String,
+    new_field: String,
+    value: String,
+) -> Result<(), String> {
     let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = con.hset(&key, &field, &value).await.map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("HSET")
-                .arg(&key)
-                .arg(&field)
-                .arg(&value)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .cmd("HSET").arg(&key).arg(&new_field).arg(&value).ignore()
+        .cmd("HDEL").arg(&key).arg(&old_field).ignore();
+    conn.query_pipe::<()>(&pipe).await.map_err(e2s)
 }
 
 #[tauri::command]
-pub async fn delete_keys(
-    state: State<'_, RedisState>,
-    keys: Vec<String>,
-) -> Result<u64, String> {
+pub async fn delete_keys(state: State<'_, RedisState>, keys: Vec<String>) -> Result<u64, String> {
     if keys.is_empty() {
         return Ok(0);
     }
     let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
+    match &conn {
+        RedisConnection::Standalone(_) => {
             let mut total = 0u64;
             for chunk in keys.chunks(500) {
-                let deleted: u64 = match redis::cmd("UNLINK").arg(chunk).query_async(&mut con).await {
-                    Ok(c) => c,
-                    Err(_) => con.del(chunk).await.map_err(|e| e.to_string())?,
+                total += match conn.query::<u64>(redis::cmd("UNLINK").arg(chunk)).await {
+                    Ok(n) => n,
+                    Err(e) if is_connection_error(&e) => return Err(e.to_string()),
+                    Err(_) => conn.query::<u64>(redis::cmd("DEL").arg(chunk)).await.map_err(e2s)?,
                 };
-                total += deleted;
             }
             Ok(total)
         }
-        RedisConnection::Cluster { cluster, .. } => {
-            let mut total = 0u64;
-            for chunk in keys.chunks(200) {
-                let tasks = chunk.iter().map(|key| {
-                    let mut cl = cluster.clone();
-                    let k = key.clone();
-                    async move {
-                        match redis::cmd("UNLINK").arg(&k).query_async::<u64>(&mut cl).await {
-                            Ok(d) => Ok(d),
-                            Err(_) => redis::cmd("DEL").arg(&k).query_async::<u64>(&mut cl).await,
-                        }
+        RedisConnection::Cluster { .. } => {
+            // Keys live in different slots: one command per key, 64 in flight.
+            let results: Vec<Result<u64, String>> = futures::stream::iter(keys.into_iter().map(|k| {
+                let conn = conn.clone();
+                async move {
+                    match conn.query::<u64>(redis::cmd("UNLINK").arg(&k)).await {
+                        Ok(n) => Ok(n),
+                        Err(_) => conn.query::<u64>(redis::cmd("DEL").arg(&k)).await.map_err(e2s),
                     }
-                });
-                let results = futures::future::join_all(tasks).await;
-                for res in results {
-                    total += res.map_err(|e| e.to_string())?;
                 }
+            }))
+            .buffer_unordered(64)
+            .collect()
+            .await;
+            let mut total = 0;
+            for r in results {
+                total += r?;
             }
             Ok(total)
         }
@@ -894,116 +620,38 @@ pub async fn delete_keys(
 }
 
 #[tauri::command]
-pub async fn rename_key(
-    state: State<'_, RedisState>,
-    old_key: String,
-    new_key: String,
-) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = redis::cmd("RENAME")
-                .arg(&old_key)
-                .arg(&new_key)
-                .query_async(&mut con)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("RENAME")
-                .arg(&old_key)
-                .arg(&new_key)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+pub async fn rename_key(state: State<'_, RedisState>, old_key: String, new_key: String) -> Result<(), String> {
+    // RENAMENX: never silently overwrite an existing key.
+    let ok = int_of(exec(&state, redis::cmd("RENAMENX").arg(&old_key).arg(&new_key)).await?);
+    if ok == 0 {
+        return Err(format!("Key '{}' already exists", new_key));
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_key_ttl(
-    state: State<'_, RedisState>,
-    key: String,
-    ttl: i64,
-) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            if ttl < 0 {
-                let _: () = redis::cmd("PERSIST")
-                    .arg(&key)
-                    .query_async(&mut con)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let _: () = con.expire(&key, ttl).await.map_err(|e| e.to_string())?;
-            }
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            if ttl < 0 {
-                let _: () = redis::cmd("PERSIST")
-                    .arg(&key)
-                    .query_async(&mut cluster)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                let _: () = redis::cmd("EXPIRE")
-                    .arg(&key)
-                    .arg(ttl)
-                    .query_async(&mut cluster)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    Ok(())
+pub async fn set_key_ttl(state: State<'_, RedisState>, key: String, ttl: i64) -> Result<(), String> {
+    let cmd = if ttl < 0 {
+        redis::cmd("PERSIST").arg(&key).clone()
+    } else {
+        redis::cmd("EXPIRE").arg(&key).arg(ttl).clone()
+    };
+    exec(&state, &cmd).await.map(|_| ())
 }
 
 #[tauri::command]
-pub async fn delete_hash_field(
-    state: State<'_, RedisState>,
-    key: String,
-    field: String,
-) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = con.hdel(&key, &field).await.map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("HDEL")
-                .arg(&key)
-                .arg(&field)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+pub async fn delete_hash_field(state: State<'_, RedisState>, key: String, field: String) -> Result<(), String> {
+    exec(&state, redis::cmd("HDEL").arg(&key).arg(&field)).await.map(|_| ())
 }
 
 #[tauri::command]
-pub async fn add_list_item(
-    state: State<'_, RedisState>,
-    key: String,
-    value: String,
-) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = con.rpush(&key, &value).await.map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("RPUSH")
-                .arg(&key)
-                .arg(&value)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+pub async fn add_list_item(state: State<'_, RedisState>, key: String, value: String) -> Result<(), String> {
+    exec(&state, redis::cmd("RPUSH").arg(&key).arg(&value)).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn set_list_item(state: State<'_, RedisState>, key: String, index: i64, value: String) -> Result<(), String> {
+    exec(&state, redis::cmd("LSET").arg(&key).arg(index).arg(&value)).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -1013,77 +661,17 @@ pub async fn delete_list_item(
     value: String,
     count: Option<i64>,
 ) -> Result<u64, String> {
-    let conn = state.get_active_connection().await?;
-    let cnt = count.unwrap_or(1);
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let removed: u64 = redis::cmd("LREM")
-                .arg(&key)
-                .arg(cnt)
-                .arg(&value)
-                .query_async(&mut con)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let removed: u64 = redis::cmd("LREM")
-                .arg(&key)
-                .arg(cnt)
-                .arg(&value)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-    }
+    exec(&state, redis::cmd("LREM").arg(&key).arg(count.unwrap_or(1)).arg(&value)).await.map(int_of)
 }
 
 #[tauri::command]
-pub async fn add_set_member(
-    state: State<'_, RedisState>,
-    key: String,
-    value: String,
-) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = con.sadd(&key, &value).await.map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("SADD")
-                .arg(&key)
-                .arg(&value)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+pub async fn add_set_member(state: State<'_, RedisState>, key: String, value: String) -> Result<(), String> {
+    exec(&state, redis::cmd("SADD").arg(&key).arg(&value)).await.map(|_| ())
 }
 
 #[tauri::command]
-pub async fn delete_set_member(
-    state: State<'_, RedisState>,
-    key: String,
-    member: String,
-) -> Result<u64, String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let removed: u64 = con.srem(&key, &member).await.map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let removed: u64 = redis::cmd("SREM")
-                .arg(&key)
-                .arg(&member)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-    }
+pub async fn delete_set_member(state: State<'_, RedisState>, key: String, member: String) -> Result<u64, String> {
+    exec(&state, redis::cmd("SREM").arg(&key).arg(&member)).await.map(int_of)
 }
 
 #[tauri::command]
@@ -1093,57 +681,12 @@ pub async fn add_zset_member(
     score: f64,
     member: String,
 ) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let _: () = redis::cmd("ZADD")
-                .arg(&key)
-                .arg(score)
-                .arg(&member)
-                .query_async(&mut con)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let _: () = redis::cmd("ZADD")
-                .arg(&key)
-                .arg(score)
-                .arg(&member)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
+    exec(&state, redis::cmd("ZADD").arg(&key).arg(score).arg(&member)).await.map(|_| ())
 }
 
 #[tauri::command]
-pub async fn delete_zset_member(
-    state: State<'_, RedisState>,
-    key: String,
-    member: String,
-) -> Result<u64, String> {
-    let conn = state.get_active_connection().await?;
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            let removed: u64 = redis::cmd("ZREM")
-                .arg(&key)
-                .arg(&member)
-                .query_async(&mut con)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            let removed: u64 = redis::cmd("ZREM")
-                .arg(&key)
-                .arg(&member)
-                .query_async(&mut cluster)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(removed)
-        }
-    }
+pub async fn delete_zset_member(state: State<'_, RedisState>, key: String, member: String) -> Result<u64, String> {
+    exec(&state, redis::cmd("ZREM").arg(&key).arg(&member)).await.map(int_of)
 }
 
 #[tauri::command]
@@ -1158,270 +701,331 @@ pub async fn create_key(
     if key.is_empty() {
         return Err("Key name cannot be empty".to_string());
     }
-
     let conn = state.get_active_connection().await?;
 
-    match conn {
-        RedisConnection::Standalone(mut con) => {
-            match key_type.to_lowercase().as_str() {
-                "string" => {
-                    let _: () = con.set(&key, &value).await.map_err(|e| e.to_string())?;
-                }
-                "hash" => {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&value) {
-                        for (f, v) in map {
-                            let _: () = con.hset(&key, f, v).await.map_err(|e| e.to_string())?;
-                        }
-                    } else {
-                        let parts: Vec<&str> = value.splitn(2, ':').collect();
-                        let (f, v) = if parts.len() == 2 {
-                            (parts[0].trim(), parts[1].trim())
-                        } else {
-                            ("field", value.as_str())
-                        };
-                        let _: () = con.hset(&key, f, v).await.map_err(|e| e.to_string())?;
-                    }
-                }
-                "list" => {
-                    let _: () = con.rpush(&key, &value).await.map_err(|e| e.to_string())?;
-                }
-                "set" => {
-                    let _: () = con.sadd(&key, &value).await.map_err(|e| e.to_string())?;
-                }
-                "zset" => {
-                    let parts: Vec<&str> = value.split_whitespace().collect();
-                    let (score, member) = if parts.len() >= 2 {
-                        let s = parts[0].parse::<f64>().unwrap_or(0.0);
-                        (s, parts[1..].join(" "))
-                    } else {
-                        (0.0, value.clone())
-                    };
-                    let _: () = redis::cmd("ZADD")
-                        .arg(&key)
-                        .arg(score)
-                        .arg(&member)
-                        .query_async(&mut con)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                _ => return Err(format!("Unsupported key type: {}", key_type)),
-            }
-
-            if let Some(t) = ttl {
-                if t > 0 {
-                    let _: () = con.expire(&key, t).await.map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        RedisConnection::Cluster { mut cluster, .. } => {
-            match key_type.to_lowercase().as_str() {
-                "string" => {
-                    let _: () = redis::cmd("SET")
-                        .arg(&key)
-                        .arg(&value)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                "hash" => {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&value) {
-                        for (f, v) in map {
-                            let _: () = redis::cmd("HSET")
-                                .arg(&key)
-                                .arg(f)
-                                .arg(v)
-                                .query_async(&mut cluster)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
-                    } else {
-                        let parts: Vec<&str> = value.splitn(2, ':').collect();
-                        let (f, v) = if parts.len() == 2 {
-                            (parts[0].trim(), parts[1].trim())
-                        } else {
-                            ("field", value.as_str())
-                        };
-                        let _: () = redis::cmd("HSET")
-                            .arg(&key)
-                            .arg(f)
-                            .arg(v)
-                            .query_async(&mut cluster)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-                "list" => {
-                    let _: () = redis::cmd("RPUSH")
-                        .arg(&key)
-                        .arg(&value)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                "set" => {
-                    let _: () = redis::cmd("SADD")
-                        .arg(&key)
-                        .arg(&value)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                "zset" => {
-                    let parts: Vec<&str> = value.split_whitespace().collect();
-                    let (score, member) = if parts.len() >= 2 {
-                        let s = parts[0].parse::<f64>().unwrap_or(0.0);
-                        (s, parts[1..].join(" "))
-                    } else {
-                        (0.0, value.clone())
-                    };
-                    let _: () = redis::cmd("ZADD")
-                        .arg(&key)
-                        .arg(score)
-                        .arg(&member)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                _ => return Err(format!("Unsupported key type: {}", key_type)),
-            }
-
-            if let Some(t) = ttl {
-                if t > 0 {
-                    let _: () = redis::cmd("EXPIRE")
-                        .arg(&key)
-                        .arg(t)
-                        .query_async(&mut cluster)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
+    if int_of(conn.query(redis::cmd("EXISTS").arg(&key)).await.map_err(e2s)?) > 0 {
+        return Err(format!("Key '{}' already exists", key));
     }
 
-    Ok(())
+    let cmd = match key_type.to_lowercase().as_str() {
+        "string" => redis::cmd("SET").arg(&key).arg(&value).clone(),
+        "hash" => {
+            // UI sends {"field": "value", ...}; plain "field:value" kept for compatibility.
+            let pairs: Vec<(String, String)> = match serde_json::from_str::<HashMap<String, String>>(&value) {
+                Ok(map) if !map.is_empty() => map.into_iter().collect(),
+                _ => match value.split_once(':') {
+                    Some((f, v)) => vec![(f.to_string(), v.to_string())],
+                    None => vec![("field".to_string(), value.clone())],
+                },
+            };
+            let mut c = redis::cmd("HSET");
+            c.arg(&key);
+            for (f, v) in pairs {
+                c.arg(f).arg(v);
+            }
+            c
+        }
+        "list" => redis::cmd("RPUSH").arg(&key).arg(&value).clone(),
+        "set" => redis::cmd("SADD").arg(&key).arg(&value).clone(),
+        "zset" => {
+            // "<score> <member>" — member may contain spaces.
+            let (score, member) = match value.trim_start().split_once(' ') {
+                Some((s, m)) => match s.parse::<f64>() {
+                    Ok(s) => (s, m.to_string()),
+                    Err(_) => (0.0, value.clone()),
+                },
+                None => (0.0, value.clone()),
+            };
+            redis::cmd("ZADD").arg(&key).arg(score).arg(member).clone()
+        }
+        _ => return Err(format!("Unsupported key type: {}", key_type)),
+    };
+
+    match ttl.filter(|t| *t > 0) {
+        Some(t) => {
+            let mut pipe = redis::pipe();
+            pipe.atomic().add_command(cmd).ignore();
+            pipe.cmd("EXPIRE").arg(&key).arg(t).ignore();
+            conn.query_pipe::<()>(&pipe).await.map_err(e2s)
+        }
+        None => conn.query::<redis::Value>(&cmd).await.map(|_| ()).map_err(e2s),
+    }
 }
 
-#[tauri::command]
-pub async fn execute_command(
-    state: State<'_, RedisState>,
-    command: String,
-) -> Result<String, String> {
-    let conn = state.get_active_connection().await?;
+// ─── Console ────────────────────────────────────────────────────────────────
 
-    let parts = parse_command_line(&command);
+#[tauri::command]
+pub async fn execute_command(state: State<'_, RedisState>, command: String) -> Result<String, String> {
+    let conn = state.get_active_connection().await?;
+    let parts = parse_command_line(&command)?;
     if parts.is_empty() {
         return Err("Empty command".to_string());
     }
-
-    let cmd_name = parts[0].to_uppercase();
-    let mut cmd = redis::cmd(&cmd_name);
+    let mut cmd = redis::cmd(&String::from_utf8_lossy(&parts[0]).to_uppercase());
     for arg in &parts[1..] {
-        cmd.arg(arg.as_str());
+        cmd.arg(arg.as_slice());
     }
-
-    let result: redis::RedisResult<redis::Value> = match conn {
-        RedisConnection::Standalone(mut con) => cmd.query_async(&mut con).await,
-        RedisConnection::Cluster { mut cluster, .. } => cmd.query_async(&mut cluster).await,
-    };
-
-    match result {
+    match conn.query::<redis::Value>(&cmd).await {
         Ok(value) => Ok(format_redis_value(&value, 0)),
         Err(e) => Err(format!("(error) {}", e)),
     }
 }
 
-fn parse_command_line(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quote = false;
-    let mut quote_char = '"';
+/// redis-cli compatible tokenizer: quotes, and \n \t \" \\ \xHH escapes inside double quotes.
+fn parse_command_line(input: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    let mut quote: Option<char> = None;
 
-    for ch in input.chars() {
-        match ch {
-            '"' | '\'' if !in_quote => {
-                in_quote = true;
-                quote_char = ch;
-            }
-            c if c == quote_char && in_quote => {
-                in_quote = false;
-            }
-            ' ' if !in_quote => {
-                if !current.is_empty() {
-                    parts.push(current.clone());
-                    current.clear();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => match chars.next() {
+                    Some('n') => cur.push(b'\n'),
+                    Some('r') => cur.push(b'\r'),
+                    Some('t') => cur.push(b'\t'),
+                    Some('x') => {
+                        let hex: String = chars.by_ref().take(2).collect();
+                        let byte = u8::from_str_radix(&hex, 16).map_err(|_| format!("Invalid escape \\x{}", hex))?;
+                        cur.push(byte);
+                    }
+                    Some(c) => {
+                        let mut buf = [0u8; 4];
+                        cur.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => return Err("Unterminated escape".to_string()),
+                },
+                c => {
+                    let mut buf = [0u8; 4];
+                    cur.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            },
+            Some(_) => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    let mut buf = [0u8; 4];
+                    cur.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
             }
-            _ => current.push(ch),
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    has_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        parts.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                c => {
+                    let mut buf = [0u8; 4];
+                    cur.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    has_token = true;
+                }
+            },
         }
     }
-    if !current.is_empty() {
-        parts.push(current);
+    if quote.is_some() {
+        return Err("Unbalanced quotes".to_string());
     }
-    parts
+    if has_token {
+        parts.push(cur);
+    }
+    Ok(parts)
+}
+
+fn quote_bytes(data: &[u8]) -> String {
+    match std::str::from_utf8(data) {
+        Ok(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Err(_) => {
+            let mut out = String::from("\"");
+            for &b in data {
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    0x20..=0x7e => out.push(b as char),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    _ => out.push_str(&format!("\\x{:02x}", b)),
+                }
+            }
+            out.push('"');
+            out
+        }
+    }
+}
+
+fn format_list<'a>(items: impl Iterator<Item = &'a redis::Value>, indent: usize, empty: &str) -> String {
+    let pad = "   ".repeat(indent);
+    let lines: Vec<String> = items
+        .enumerate()
+        .map(|(i, item)| {
+            let prefix = if i == 0 { String::new() } else { pad.clone() };
+            format!("{}{}) {}", prefix, i + 1, format_redis_value(item, indent + 1))
+        })
+        .collect();
+    if lines.is_empty() {
+        empty.to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn format_redis_value(value: &redis::Value, indent: usize) -> String {
-    let pad = "  ".repeat(indent);
+    use redis::Value as V;
     match value {
-        redis::Value::Nil => "(nil)".to_string(),
-        redis::Value::Int(i) => format!("(integer) {}", i),
-        redis::Value::BulkString(data) => {
-            match String::from_utf8(data.clone()) {
-                Ok(s) => format!("\"{}\"", s),
-                Err(_) => format!("(binary) {} bytes", data.len()),
-            }
-        }
-        redis::Value::Array(arr) => {
-            if arr.is_empty() {
-                return "(empty array)".to_string();
-            }
-            let mut lines = Vec::new();
-            for (i, item) in arr.iter().enumerate() {
-                let formatted = format_redis_value(item, indent + 1);
-                lines.push(format!("{}{}) {}", pad, i + 1, formatted));
-            }
-            lines.join("\n")
-        }
-        redis::Value::SimpleString(s) => s.clone(),
-        redis::Value::Okay => "OK".to_string(),
-        redis::Value::Map(pairs) => {
+        V::Nil => "(nil)".to_string(),
+        V::Int(i) => format!("(integer) {}", i),
+        V::BulkString(data) => quote_bytes(data),
+        V::Array(arr) => format_list(arr.iter(), indent, "(empty array)"),
+        V::Set(items) => format_list(items.iter(), indent, "(empty set)"),
+        V::Push { data, .. } => format_list(data.iter(), indent, "(empty push)"),
+        V::SimpleString(s) => s.clone(),
+        V::Okay => "OK".to_string(),
+        V::Map(pairs) => {
             if pairs.is_empty() {
                 return "(empty map)".to_string();
             }
-            let mut lines = Vec::new();
-            for (i, (k, v)) in pairs.iter().enumerate() {
-                let key_str = format_redis_value(k, 0);
-                let val_str = format_redis_value(v, indent + 1);
-                lines.push(format!("{}{}) {} => {}", pad, i + 1, key_str, val_str));
-            }
-            lines.join("\n")
+            let pad = "   ".repeat(indent);
+            pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let prefix = if i == 0 { String::new() } else { pad.clone() };
+                    format!("{}{}) {} => {}", prefix, i + 1, format_redis_value(k, 0), format_redis_value(v, indent + 1))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         }
-        redis::Value::Double(f) => format!("(double) {}", f),
-        redis::Value::Boolean(b) => format!("(boolean) {}", b),
-        redis::Value::VerbatimString { format: _, text } => format!("\"{}\"", text),
-        redis::Value::BigNumber(n) => format!("(big number) {}", n),
-        redis::Value::Set(items) => {
-            if items.is_empty() {
-                return "(empty set)".to_string();
-            }
-            let mut lines = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                let formatted = format_redis_value(item, indent + 1);
-                lines.push(format!("{}{}) {}", pad, i + 1, formatted));
-            }
-            lines.join("\n")
+        V::Double(f) => format!("(double) {}", f),
+        V::Boolean(b) => format!("(boolean) {}", b),
+        V::VerbatimString { text, .. } => text.clone(),
+        V::BigNumber(n) => format!("(big number) {}", n),
+        V::Attribute { data, .. } => format_redis_value(data, indent),
+        V::ServerError(e) => format!("(error) {}", e.details().unwrap_or("unknown")),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<Vec<u8>> {
+        v.iter().map(|x| x.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn tokenizes_like_redis_cli() {
+        assert_eq!(parse_command_line("SET a b").unwrap(), s(&["SET", "a", "b"]));
+        assert_eq!(parse_command_line("  SET   a  \"hello world\" ").unwrap(), s(&["SET", "a", "hello world"]));
+        assert_eq!(parse_command_line("SET a 'it\\'s'").unwrap_err(), "Unbalanced quotes");
+        assert_eq!(parse_command_line("SET a \"x\\ny\"").unwrap(), s(&["SET", "a", "x\ny"]));
+        assert_eq!(parse_command_line("SET a \"\\x41\"").unwrap(), s(&["SET", "a", "A"]));
+        assert_eq!(parse_command_line("SET a \"\"").unwrap(), s(&["SET", "a", ""]));
+        assert!(parse_command_line("GET \"oops").is_err());
+    }
+
+    /// Runs only when REDIS_TEST_URL points at a disposable Redis (it writes keys).
+    #[tokio::test]
+    async fn integration_scan_and_detail() {
+        use crate::redis_client::Auth;
+        let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
+        let st = RedisState::new();
+        st.connect("t", "t", &url, Auth::default()).await.unwrap();
+        let conn = st.get_active_connection().await.unwrap();
+        conn.query::<()>(&redis::cmd("FLUSHDB")).await.unwrap();
+
+        let mut pipe = redis::pipe();
+        for i in 0..5000 {
+            pipe.cmd("SET").arg(format!("user:{}:name", i)).arg("x").ignore();
         }
-        redis::Value::Attribute { data, attributes: _ } => {
-            format_redis_value(data, indent)
+        for i in 0..300 {
+            pipe.cmd("HSET").arg(format!("cart:{}", i)).arg("f").arg("v").ignore();
         }
-        redis::Value::Push { kind: _, data } => {
-            let mut lines = Vec::new();
-            for (i, item) in data.iter().enumerate() {
-                let formatted = format_redis_value(item, indent + 1);
-                lines.push(format!("{}{}) {}", pad, i + 1, formatted));
+        for i in 0..1200 {
+            pipe.cmd("HSET").arg("big:hash").arg(format!("f{}", i)).arg(i).ignore();
+        }
+        pipe.cmd("SET").arg("big:str").arg("a".repeat(MAX_STRING_BYTES + 10)).ignore();
+        pipe.cmd("RPUSH").arg("l").arg("a").arg("b").arg("a").ignore();
+        conn.query_pipe::<()>(&pipe).await.unwrap();
+        let total = 5000 + 300 + 3;
+
+        let (_, mut con) = st.get_master_connections().await.unwrap().remove(0);
+
+        // Full scan in pages must return every key exactly once.
+        let mut seen = HashSet::new();
+        let mut cur = 0u64;
+        let mut pages = 0;
+        loop {
+            let (next, entries) = scan_node(&mut con, cur, "*", 1000, "").await.unwrap();
+            pages += 1;
+            for e in entries {
+                seen.insert(e.name);
             }
-            lines.join("\n")
+            if next == 0 { break; }
+            cur = next;
         }
-        redis::Value::ServerError(e) => format!("(error) {}", e.details().unwrap_or("unknown")),
+        assert_eq!(seen.len(), total, "pages={}", pages);
+
+        // Type-filtered + pattern scan.
+        let (next, hashes) = scan_node(&mut con, 0, "cart:*", 10_000, "hash").await.unwrap();
+        assert_eq!(next, 0);
+        assert_eq!(hashes.len(), 300);
+        assert!(hashes.iter().all(|e| e.key_type == "hash"));
+
+        // Native fallback path gives the same answer.
+        let mut typed = true;
+        let mut cur = 0u64;
+        let mut n = 0;
+        loop {
+            let (next, e) = scan_step_native(&mut con, cur, "cart:*", "hash", &mut typed).await.unwrap();
+            n += e.len();
+            if next == 0 { break; }
+            cur = next;
+        }
+        assert_eq!(n, 300);
+
+        // Detail via EVALSHA: partial hash, truncated string, list.
+        let res: (String, i64, usize, Vec<Vec<u8>>, i64) = conn
+            .invoke_script(detail_script(), &["big:hash"], &["500".into(), MAX_STRING_BYTES.to_string()])
+            .await
+            .unwrap();
+        assert_eq!((res.0.as_str(), res.2, res.4), ("hash", 1200, 1));
+        let d = build_detail("big:hash", res.0, res.1, res.2, res.3, res.4 == 1);
+        assert!(matches!(d.value, KeyValue::Hash(ref f) if !f.is_empty()));
+
+        let res: (String, i64, usize, Vec<Vec<u8>>, i64) = conn
+            .invoke_script(detail_script(), &["big:str"], &["500".into(), MAX_STRING_BYTES.to_string()])
+            .await
+            .unwrap();
+        assert_eq!((res.2, res.3[0].len(), res.4), (MAX_STRING_BYTES + 10, MAX_STRING_BYTES, 1));
+
+        let fb = key_detail_fallback(&conn, "big:str", 500).await.unwrap();
+        assert!(fb.truncated && fb.size == MAX_STRING_BYTES + 10);
+        let fb = key_detail_fallback(&conn, "l", 2).await.unwrap();
+        assert!(fb.truncated && fb.size == 3);
+
+        let missing: (String, i64, usize, Vec<Vec<u8>>, i64) = conn
+            .invoke_script(detail_script(), &["nope"], &["500".into(), "10".into()])
+            .await
+            .unwrap();
+        assert_eq!(missing.0, "none");
+
+        conn.query::<()>(&redis::cmd("FLUSHDB")).await.unwrap();
+    }
+
+    #[test]
+    fn formats_binary_and_nested() {
+        assert_eq!(quote_bytes(b"hi"), "\"hi\"");
+        assert_eq!(quote_bytes(&[0xff, b'a']), "\"\\xffa\"");
+        let v = redis::Value::Array(vec![redis::Value::Int(1), redis::Value::Nil]);
+        assert_eq!(format_redis_value(&v, 0), "1) (integer) 1\n2) (nil)");
     }
 }

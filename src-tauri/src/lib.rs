@@ -1,5 +1,6 @@
 mod redis_client;
 mod commands;
+mod secrets;
 
 use redis_client::RedisState;
 use commands::connection::*;
@@ -20,6 +21,7 @@ pub fn run() {
             connect_redis,
             disconnect_redis,
             set_active_connection,
+            rename_connection,
             get_connections,
             test_connection,
             get_server_info,
@@ -28,11 +30,13 @@ pub fn run() {
             get_key_detail,
             set_key_value,
             set_hash_field,
+            rename_hash_field,
             delete_keys,
             rename_key,
             set_key_ttl,
             delete_hash_field,
             add_list_item,
+            set_list_item,
             delete_list_item,
             add_set_member,
             delete_set_member,
@@ -40,6 +44,10 @@ pub fn run() {
             delete_zset_member,
             create_key,
             execute_command,
+            secrets::secret_store,
+            secrets::secret_delete,
+            secrets::secret_copy,
+            secrets::secret_exists,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

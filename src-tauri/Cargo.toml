@@ -1,6 +1,6 @@
 [package]
 name = "redis-manager"
-version = "0.1.9"
+version = "0.2.0"
 description = "Redis Manager - A lightweight Redis management tool"
 authors = ["you"]
 edition = "2021"
@@ -22,6 +22,16 @@ serde_json = "1"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
+
+# Connection passwords live in the OS credential store, never in the webview's storage.
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [profile.release]
 opt-level = 'z'
