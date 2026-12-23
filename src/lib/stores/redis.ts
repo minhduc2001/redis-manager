@@ -88,6 +88,12 @@ export function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+/** True when the active connection is in read-only (safe) mode. UI hides writes; the backend enforces it. */
+export const activeReadOnly = derived(
+  [savedConnections, activeConnectionId],
+  ([$saved, $id]) => !!$id && !!$saved.find((c) => c.id === $id)?.readOnly
+);
+
 export function getSaved(id: string): SavedConnection | undefined {
   return get(savedConnections).find((c) => c.id === id);
 }

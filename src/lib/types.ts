@@ -77,5 +77,7 @@ export interface SavedConnection {
   /** Legacy plain-text password (pre-keychain). Migrated away on startup; never written anymore. */
   password?: string;
   color?: ConnColor;
+  /** Safe mode: the backend refuses every write on this connection. */
+  readOnly?: boolean;
   lastUsedAt?: number;
 }

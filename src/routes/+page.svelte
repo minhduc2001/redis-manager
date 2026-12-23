@@ -12,6 +12,7 @@
   import Toaster from '$lib/components/Toaster.svelte';
   import Modal from '$lib/components/Modal.svelte';
   import Icons from '$lib/components/Icons.svelte';
+  import { rightPanelTab } from '$lib/stores/ui';
 
   const WIDTHS_KEY = 'redis-manager-panel-widths';
   const MIN_SIDEBAR = 180;
@@ -20,7 +21,6 @@
   const MAX_KEYS = 720;
 
   let booting = true;
-  let rightPanel: 'detail' | 'console' = 'detail';
   let consoleMounted = false;
   let managerId: string | null = null;
   let manager: ConnectionManager;
@@ -31,7 +31,7 @@
   let containerEl: HTMLDivElement;
   let dragging: 'sidebar' | 'keys' | null = null;
 
-  $: if (rightPanel === 'console') consoleMounted = true;
+  $: if ($rightPanelTab === 'console') consoleMounted = true;
 
   onMount(async () => {
     try {
@@ -87,7 +87,7 @@
       keyBrowser?.openCreate();
     } else if (mod && e.key === '`') {
       e.preventDefault();
-      rightPanel = rightPanel === 'console' ? 'detail' : 'console';
+      rightPanelTab.set($rightPanelTab === 'console' ? 'detail' : 'console');
     }
   }
 </script>
@@ -128,16 +128,16 @@
 
       <section class="pane right">
         <div class="tabs" role="tablist">
-          <button class="tab" class:on={rightPanel === 'detail'} on:click={() => (rightPanel = 'detail')} role="tab" aria-selected={rightPanel === 'detail'}>
+          <button class="tab" class:on={$rightPanelTab === 'detail'} on:click={() => rightPanelTab.set('detail')} role="tab" aria-selected={$rightPanelTab === 'detail'}>
             <Icons name="key" size={12} /> Value
           </button>
-          <button class="tab" class:on={rightPanel === 'console'} on:click={() => (rightPanel = 'console')} role="tab" aria-selected={rightPanel === 'console'} title="Ctrl+`">
+          <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="Ctrl+`">
             <Icons name="terminal" size={12} /> CLI
           </button>
         </div>
-        <div class="tab-body" class:hidden={rightPanel !== 'detail'}><KeyDetail /></div>
+        <div class="tab-body" class:hidden={$rightPanelTab !== 'detail'}><KeyDetail /></div>
         {#if consoleMounted}
-          <div class="tab-body" class:hidden={rightPanel !== 'console'}><Console /></div>
+          <div class="tab-body" class:hidden={$rightPanelTab !== 'console'}><Console /></div>
         {/if}
       </section>
     </div>
