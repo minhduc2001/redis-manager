@@ -1,6 +1,8 @@
 mod redis_client;
 mod commands;
 mod secrets;
+mod conn_options;
+mod ssh_tunnel;
 
 use redis_client::RedisState;
 use commands::connection::*;
@@ -12,6 +14,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            use tauri::Manager;
+            if let Ok(dir) = app.path().app_config_dir() {
+                ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));
+            }
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             Ok(())
@@ -49,6 +55,10 @@ pub fn run() {
             secrets::secret_delete,
             secrets::secret_copy,
             secrets::secret_exists,
+            // Connection layer: DB switcher, SSH host keys
+            select_db,
+            get_keyspace,
+            ssh_forget_host_key,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

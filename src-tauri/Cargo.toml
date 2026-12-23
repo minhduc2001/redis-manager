@@ -19,7 +19,11 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async", "tokio-rustls-comp", "tls-rustls-insecure"] }
+# TLS via rustls + ring (no OpenSSL, no cmake/NASM). Listed directly to pin the ring crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# SSH tunnels: pure Rust, ring backend (the default aws-lc-rs backend needs cmake/NASM on Windows).
+russh = { version = "0.67", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 
