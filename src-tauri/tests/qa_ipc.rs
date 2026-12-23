@@ -871,3 +871,27 @@ fn saved_password_is_only_sent_to_its_own_server() {
     ui.ok("secret_delete", json!({ "id": id }));
     assert!(!received.contains(&secret), "the stored password was sent to an arbitrary host: {:?}", received);
 }
+
+/// OPEN FINDING (not fixed): TLS through an SSH tunnel verifies the certificate
+/// against the local forward address (127.0.0.1), not the Redis host name, so a
+/// properly configured TLS Redis behind a bastion only works with skip-verify.
+/// RM_IT_QA_TLS_VIA_SSH=<redis host:port as seen from the sshd, cert issued for that
+/// host name by RM_IT_TLS_DIR/ca.crt>, with the senior SSH env.
+#[test]
+#[ignore = "open finding: TLS over SSH verifies 127.0.0.1 instead of the Redis host name"]
+fn tls_through_ssh_verifies_the_redis_host_name() {
+    let (Some(target), Some(dir), Some(ssh), Some(user), Some(key)) =
+        (env("RM_IT_QA_TLS_VIA_SSH"), env("RM_IT_TLS_DIR"), env("RM_IT_SSH"), env("RM_IT_SSH_USER"), env("RM_IT_SSH_KEY"))
+    else {
+        return;
+    };
+    let (host, port) = host_port(&ssh);
+    let ui = ui();
+    let _ = ui.call("ssh_forget_host_key", json!({ "host": host, "port": port }));
+    let ssh = json!({ "host": host, "port": port, "username": user, "privateKeyPath": key });
+    // skip-verify works (the tunnel and TLS are fine)...
+    ui.connect("insecure", &target, json!({ "ssh": ssh, "tls": { "skipVerify": true } }));
+    // ...but a CA-verified connection to the right host name must work too.
+    let verified = ui.call("connect_redis", json!({ "id": "v", "name": "v", "url": target, "options": { "ssh": ssh, "tls": { "caFile": format!("{}/ca.crt", dir) } } }));
+    assert!(verified.is_ok(), "{:?}", verified);
+}
