@@ -549,14 +549,21 @@ impl RedisState {
         Ok(entry.connection)
     }
 
-    /// Guard for raw commands (CLI): refuses write commands on a read-only connection.
-    pub async fn ensure_command_allowed(&self, args: &[Vec<u8>]) -> Result<(), String> {
+    /// Guard for raw commands (CLI). Refuses commands that would corrupt the
+    /// shared multiplexed connection, and write commands on a read-only
+    /// connection. Returns the connection the command must run on (the one
+    /// that was checked, so a concurrent switch of the active connection
+    /// cannot send it elsewhere).
+    pub async fn ensure_command_allowed(&self, args: &[Vec<u8>]) -> Result<RedisConnection, String> {
         let entry = self.get_active_entry().await?;
-        if entry.read_only && is_write_command(args) {
-            let name = args.first().map(|a| String::from_utf8_lossy(a).to_uppercase()).unwrap_or_default();
+        let name = args.first().map(|a| String::from_utf8_lossy(a).to_uppercase()).unwrap_or_default();
+        if let Some(why) = connection_state_command(args) {
+            return Err(format!("{} cannot be used in the console: {}", name, why));
+        }
+        if entry.read_only && (is_write_command(args) || server_says_write(&entry.connection, args).await) {
             return Err(format!("{} ({} is a write command)", READ_ONLY_ERROR, name));
         }
-        Ok(())
+        Ok(entry.connection)
     }
 
     pub async fn set_read_only(&self, id: &str, read_only: bool) -> Result<(), String> {
@@ -765,22 +772,97 @@ pub fn is_write_command(args: &[Vec<u8>]) -> bool {
         | "XAUTOCLAIM" | "XSETID" | "XREADGROUP" | "PFADD" | "PFMERGE" | "PFDEBUG" | "GEOADD"
         | "GEOSEARCHSTORE" | "SETBIT" | "BITOP" | "BITFIELD" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "EVAL"
         | "EVALSHA" | "FCALL" | "SHUTDOWN" | "DEBUG" | "SAVE" | "BGSAVE" | "BGREWRITEAOF" | "REPLICAOF"
-        | "SLAVEOF" | "FAILOVER" | "MULTI" | "EXEC" | "PUBLISH" | "SPUBLISH" | "MODULE" => true,
+        | "SLAVEOF" | "FAILOVER" | "MULTI" | "EXEC" | "PUBLISH" | "SPUBLISH" | "MODULE"
+        // Redis 8.x: vector sets, DELEX / MSETEX, stream XACKDEL / XDELEX / XCFGSET
+        | "VADD" | "VREM" | "VSETATTR" | "DELEX" | "MSETEX" | "XACKDEL" | "XDELEX" | "XCFGSET" => true,
         "LATENCY" => sub == "RESET",
         "SLOWLOG" => sub == "RESET",
         _ => {
             // Module commands (JSON.SET, TS.ADD, BF.ADD, FT.DROPINDEX…): guess from the verb.
             if let Some((_, verb)) = name.split_once('.') {
-                const W: [&str; 14] = [
-                    "SET", "DEL", "ADD", "INCR", "MERGE", "CLEAR", "TOGGLE", "APPEND", "POP", "INSERT", "CREATE",
-                    "DROP", "ALTER", "RESERVE",
+                const W: [&str; 22] = [
+                    "SET", "DEL", "ADD", "INCR", "DECR", "MULT", "MERGE", "CLEAR", "TOGGLE", "APPEND", "POP", "INSERT",
+                    "CREATE", "DROP", "ALTER", "RESERVE", "FORGET", "ARRTRIM", "RESET", "LOADCHUNK", "UPDATE", "RESTORE",
                 ];
-                W.iter().any(|w| verb.contains(w))
+                // FT.CONFIG SET and friends.
+                (verb == "CONFIG" && sub != "GET") || W.iter().any(|w| verb.contains(w))
             } else {
                 false
             }
         }
     }
+}
+
+/// Commands that change the state of the connection itself. The console shares
+/// one multiplexed connection with the rest of the app, so these would silently
+/// affect every other request (wrong database, queued or lost replies, pushed
+/// messages) and are refused there. Returns why.
+pub fn connection_state_command(args: &[Vec<u8>]) -> Option<&'static str> {
+    let first = args.first()?;
+    let name = String::from_utf8_lossy(first).to_uppercase();
+    let sub = args.get(1).map(|a| String::from_utf8_lossy(a).to_uppercase()).unwrap_or_default();
+    match name.as_str() {
+        "SELECT" => Some("use the database switcher instead (the console shares the app's connection)"),
+        "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" => {
+            Some("transactions need a dedicated connection; the console shares the app's connection")
+        }
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" | "MONITOR"
+        | "SYNC" | "PSYNC" => Some("it streams replies and would block the app's connection"),
+        "RESET" | "HELLO" | "AUTH" | "QUIT" => Some("it would change or close the connection the app uses"),
+        "CLIENT" if sub == "REPLY" => Some("it would make the app's connection lose replies"),
+        _ => None,
+    }
+}
+
+/// `COMMAND INFO` reply → the command's flags (None when the server does not know it).
+fn command_flags(v: &redis::Value) -> Option<Vec<String>> {
+    use redis::Value as V;
+    let entry = match v {
+        V::Array(items) | V::Set(items) => items.first()?,
+        _ => return None,
+    };
+    let (V::Array(doc) | V::Set(doc)) = entry else { return None };
+    let (V::Array(flags) | V::Set(flags)) = doc.get(2)? else { return None };
+    Some(
+        flags
+            .iter()
+            .filter_map(|f| match f {
+                V::SimpleString(s) => Some(s.to_lowercase()),
+                V::BulkString(b) => Some(String::from_utf8_lossy(b).to_lowercase()),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Asks the server whether a command writes (`COMMAND INFO` flags), so module
+/// commands and commands newer than [`is_write_command`]'s list are caught too.
+/// The subcommand form (`config|set`) is checked first. When COMMAND is not
+/// available, the static list alone decides.
+async fn server_says_write(conn: &RedisConnection, args: &[Vec<u8>]) -> bool {
+    let Some(first) = args.first() else { return false };
+    let name = String::from_utf8_lossy(first).to_lowercase();
+    // Flagged "write" by the server because of an optional STORE argument:
+    // `is_write_command` already looks at the arguments.
+    if matches!(name.as_str(), "sort" | "georadius" | "georadiusbymember") {
+        return false;
+    }
+    let mut names = Vec::with_capacity(2);
+    if let Some(sub) = args.get(1) {
+        names.push(format!("{}|{}", name, String::from_utf8_lossy(sub).to_lowercase()));
+    }
+    names.push(name);
+    for n in names {
+        match conn.query::<redis::Value>(redis::cmd("COMMAND").arg("INFO").arg(&n)).await {
+            Ok(v) => {
+                if let Some(flags) = command_flags(&v) {
+                    return flags.iter().any(|f| f == "write");
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -790,12 +872,31 @@ mod tests {
     #[test]
     fn classifies_write_commands() {
         let c = |s: &str| s.split(' ').map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
-        for w in ["SET a b", "del a", "CONFIG SET maxmemory 1", "EVAL x 0", "SORT k STORE d", "JSON.SET k $ 1", "FLUSHALL", "XGROUP CREATE s g $", "SLOWLOG RESET"] {
+        for w in ["SET a b", "del a", "CONFIG SET maxmemory 1", "EVAL x 0", "SORT k STORE d", "JSON.SET k $ 1", "FLUSHALL", "XGROUP CREATE s g $", "SLOWLOG RESET",
+            // missed before: Redis 8 core commands and module writes whose verb was not in the list
+            "VADD v VALUES 1 1 a", "vrem v a", "VSETATTR v a {}", "DELEX k", "MSETEX 1 k v EX 10", "XACKDEL s g ids 1 1-0", "XDELEX s ids 1 1-0", "XCFGSET s IDMP-DURATION 1",
+            "JSON.NUMMULTBY k $ 2", "JSON.FORGET k", "JSON.ARRTRIM k $ 0 1", "TS.DECRBY k 1", "TDIGEST.RESET k", "FT.ALIASUPDATE a i", "FT.SYNUPDATE i g t", "BF.LOADCHUNK k 1 x", "FT.CONFIG SET TIMEOUT 1"] {
             assert!(is_write_command(&c(w)), "{} should be a write", w);
         }
-        for r in ["GET a", "HGETALL h", "CONFIG GET *", "CLIENT LIST", "SORT k LIMIT 0 10", "JSON.GET k", "INFO", "SCAN 0", "SLOWLOG GET 10", "OBJECT ENCODING k", "XINFO STREAM s", "EVAL_RO x 0", "MEMORY USAGE k"] {
+        for r in ["GET a", "HGETALL h", "CONFIG GET *", "CLIENT LIST", "SORT k LIMIT 0 10", "JSON.GET k", "INFO", "SCAN 0", "SLOWLOG GET 10", "OBJECT ENCODING k", "XINFO STREAM s", "EVAL_RO x 0", "MEMORY USAGE k", "FT.CONFIG GET *", "TDIGEST.TRIMMED_MEAN k 0 1", "FT.SEARCH i *", "JSON.GET k", "TS.RANGE k - +"] {
             assert!(!is_write_command(&c(r)), "{} should be read-only", r);
         }
+    }
+
+    #[test]
+    fn refuses_connection_state_commands_in_console() {
+        let c = |s: &str| s.split(' ').map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+        for bad in ["SELECT 3", "select 0", "MULTI", "exec", "WATCH k", "SUBSCRIBE ch", "monitor", "RESET", "HELLO 3", "AUTH u p", "QUIT", "CLIENT REPLY OFF"] {
+            assert!(connection_state_command(&c(bad)).is_some(), "{} should be refused", bad);
+        }
+        for ok in ["GET a", "CLIENT LIST", "CLIENT SETNAME x", "INFO", "SWAPDB 0 1", "PUBLISH ch m"] {
+            assert!(connection_state_command(&c(ok)).is_none(), "{} should be allowed", ok);
+        }
+        use redis::Value as V;
+        let ss = |s: &str| V::SimpleString(s.into());
+        let info = V::Array(vec![V::Array(vec![V::BulkString(b"vadd".to_vec()), V::Int(-5), V::Array(vec![ss("write"), ss("denyoom"), ss("module")])])]);
+        assert_eq!(command_flags(&info).unwrap(), vec!["write", "denyoom", "module"]);
+        assert!(command_flags(&V::Array(vec![V::Nil])).is_none());
     }
 
     #[test]
@@ -843,11 +944,7 @@ mod tests {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }
 
-    /// One known-hosts file for every test of this process (the path is set once).
-    fn it_known_hosts() -> std::path::PathBuf {
-        crate::ssh_tunnel::set_known_hosts_path(std::env::temp_dir().join(format!("rm-it-known-{}.json", std::process::id())));
-        crate::ssh_tunnel::known_hosts_file()
-    }
+    use crate::test_support::it_known_hosts;
 
     async fn ping(opened: &Opened) -> String {
         opened.connection.query::<String>(&redis::cmd("PING")).await.unwrap()
@@ -899,6 +996,7 @@ mod tests {
         else {
             return;
         };
+        let _serial = crate::test_support::SSH_HOST_KEYS_LOCK.lock().await;
         let known = it_known_hosts();
         let (host, port) = split_host_port(&ssh).unwrap();
         let id = crate::ssh_tunnel::host_id(&host, port);
@@ -1004,6 +1102,7 @@ mod tests {
         if let (Some(ssh), Some(via), Some(user), Some(pw)) =
             (it_env("RM_IT_SENTINEL_SSH"), it_env("RM_IT_SENTINEL_VIA_SSH"), it_env("RM_IT_SSH_USER"), it_env("RM_IT_SSH_PASSWORD"))
         {
+            let _serial = crate::test_support::SSH_HOST_KEYS_LOCK.lock().await;
             let known = it_known_hosts();
             let (host, port) = split_host_port(&ssh).unwrap();
             let _ = crate::ssh_tunnel::forget_host_key(&known, &crate::ssh_tunnel::host_id(&host, port));

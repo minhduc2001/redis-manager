@@ -711,8 +711,8 @@ fn same_connection(a: &ConnectionEntry, b: &ConnectionEntry) -> bool {
 }
 
 #[tauri::command]
-pub async fn start_memory_analysis(
-    app: AppHandle,
+pub async fn start_memory_analysis<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, RedisState>,
     jobs: State<'_, AnalysisState>,
     options: Option<AnalysisOptions>,
@@ -1053,6 +1053,7 @@ mod tests {
     async fn integration_standalone() {
         use crate::redis_client::Auth;
         let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
+        let _serial = crate::test_support::REDIS_TEST_URL_LOCK.lock().await;
         let n: usize = std::env::var("REDIS_TEST_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000);
         let st = RedisState::new();
         st.connect("t", "t", &url, Auth::default()).await.unwrap();

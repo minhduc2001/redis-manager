@@ -764,12 +764,11 @@ pub async fn create_key(
 
 #[tauri::command]
 pub async fn execute_command(state: State<'_, RedisState>, command: String) -> Result<String, String> {
-    let conn = state.get_active_connection().await?;
     let parts = parse_command_line(&command)?;
     if parts.is_empty() {
         return Err("Empty command".to_string());
     }
-    state.ensure_command_allowed(&parts).await?;
+    let conn = state.ensure_command_allowed(&parts).await?;
     let mut cmd = redis::cmd(&String::from_utf8_lossy(&parts[0]).to_uppercase());
     for arg in &parts[1..] {
         cmd.arg(arg.as_slice());
@@ -946,6 +945,7 @@ mod tests {
     async fn integration_scan_and_detail() {
         use crate::redis_client::Auth;
         let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
+        let _serial = crate::test_support::REDIS_TEST_URL_LOCK.lock().await;
         let st = RedisState::new();
         st.connect("t", "t", &url, Auth::default()).await.unwrap();
         let conn = st.get_active_connection().await.unwrap();

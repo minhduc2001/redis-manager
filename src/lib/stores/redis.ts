@@ -90,6 +90,17 @@ export function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+/**
+ * What the data on screen belongs to: connection id + selected DB + url. Caches
+ * keyed by this (queue list, memory report) are dropped on a DB switch or a
+ * re-connect to another server, not only on a connection switch.
+ */
+export const activeScope = derived([activeConnectionId, connectionTabs], ([$id, $tabs]) => {
+  if (!$id) return null;
+  const t = $tabs.find((x) => x.id === $id);
+  return `${$id}#${t?.db ?? 0}#${t?.url ?? ''}`;
+});
+
 /** True when the active connection is in read-only (safe) mode. UI hides writes; the backend enforces it. */
 export const activeReadOnly = derived(
   [savedConnections, activeConnectionId, connectionTabs],
@@ -345,8 +356,16 @@ async function activate(id: string) {
   resetKeyState();
   serverInfo.set(null);
   keyspaceInfo.set(null);
+  const previous = get(activeConnectionId);
   activeConnectionId.set(id);
-  await tauriInvoke('set_active_connection', { id });
+  try {
+    await tauriInvoke('set_active_connection', { id });
+  } catch (e) {
+    // The backend stayed on the previous connection: do not show `id` while commands go elsewhere.
+    activeConnectionId.set(previous);
+    await refreshConnectionTabs();
+    throw e;
+  }
   await Promise.all([refreshConnectionTabs(), refreshServerInfo(), loadKeys('*', true)]);
   persistActiveIds();
 }

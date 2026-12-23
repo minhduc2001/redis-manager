@@ -1,7 +1,7 @@
 // BullMQ / Bull queue viewer state. Queue lists are cached per connection so
 // switching tabs or connections does not rescan the keyspace.
 import { writable, get } from 'svelte/store';
-import { tauriInvoke, activeConnectionId } from './redis';
+import { tauriInvoke, activeScope } from './redis';
 import { notifyError } from './toast';
 
 export interface QueueRef {
@@ -145,7 +145,7 @@ export function showCached(connId: string | null): boolean {
  * stays responsive; rounds continue until the keyspace is covered or stopped.
  */
 export async function discoverQueues(fresh = true) {
-  const connId = get(activeConnectionId);
+  const connId = get(activeScope);
   if (!connId) return;
   const seq = ++discoverSeq;
   const prev = cache.get(connId);
@@ -156,7 +156,7 @@ export async function discoverQueues(fresh = true) {
   try {
     for (let round = 1; ; round++) {
       const res = await tauriInvoke<DiscoverResult>('bullmq_discover', { cursor });
-      if (seq !== discoverSeq || get(activeConnectionId) !== connId) return;
+      if (seq !== discoverSeq || get(activeScope) !== connId) return;
       res.queues.forEach((q) => found.set(qkey(q), q));
       cursor = res.cursor;
       const complete = cursor === '0';
@@ -180,7 +180,7 @@ export function stopDiscovery() {
 
 /** Refresh counts of the given queues (all listed queues by default). */
 export async function refreshCounts(only?: QueueRef[]) {
-  const connId = get(activeConnectionId);
+  const connId = get(activeScope);
   const list = (only ?? get(queues)).map(qref);
   if (!connId || list.length === 0) return;
   try {
@@ -188,7 +188,7 @@ export async function refreshCounts(only?: QueueRef[]) {
     for (let i = 0; i < list.length; i += 200) {
       res.push(...(await tauriInvoke<QueueCounts[]>('bullmq_queue_counts', { queues: list.slice(i, i + 200) })));
     }
-    if (get(activeConnectionId) !== connId) return;
+    if (get(activeScope) !== connId) return;
     counts.update((m) => {
       const next = { ...m };
       res.forEach((c) => (next[qkey(c)] = c));
@@ -196,7 +196,7 @@ export async function refreshCounts(only?: QueueRef[]) {
     });
     countsError.set(null);
   } catch (e) {
-    countsError.set(String(e));
+    if (get(activeScope) === connId) countsError.set(String(e));
   }
 }
 

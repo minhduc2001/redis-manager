@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { get } from 'svelte/store';
-  import { activeConnectionId } from '$lib/stores/redis';
+  import { activeConnectionId, activeScope } from '$lib/stores/redis';
   import {
     queues,
     discovery,
@@ -37,7 +37,7 @@
   let now = Date.now();
 
   // Connection switch: show that connection's cached list; scan the first time it is viewed.
-  $: syncConnection($activeConnectionId, visible);
+  $: syncConnection($activeScope, visible);
   function syncConnection(id: string | null, vis: boolean) {
     if (id !== loadedConn) {
       loadedConn = id;
