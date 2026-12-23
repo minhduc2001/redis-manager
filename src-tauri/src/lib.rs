@@ -5,6 +5,7 @@ mod secrets;
 use redis_client::RedisState;
 use commands::connection::*;
 use commands::keys::*;
+use commands::streams::{get_stream_entries, stream_add, stream_delete};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -45,6 +46,9 @@ pub fn run() {
             delete_zset_member,
             create_key,
             execute_command,
+            get_stream_entries,
+            stream_add,
+            stream_delete,
             secrets::secret_store,
             secrets::secret_delete,
             secrets::secret_copy,

@@ -40,6 +40,7 @@ pub enum KeyValue {
     List(Vec<String>),
     Set(Vec<String>),
     ZSet(Vec<ZSetMember>),
+    Stream(super::streams::StreamData),
     Unknown(String),
 }
 
@@ -293,14 +294,20 @@ pub async fn get_key_detail(
         .invoke_script(detail_script(), &[&key], &[limit.to_string(), MAX_STRING_BYTES.to_string()])
         .await;
 
-    match res {
+    let mut detail = match res {
         Ok((key_type, _, _, _, _)) if key_type == "none" => {
-            Err(format!("Key '{}' does not exist or has expired", key))
+            return Err(format!("Key '{}' does not exist or has expired", key))
         }
-        Ok((key_type, ttl, size, raw, truncated)) => Ok(build_detail(&key, key_type, ttl, size, raw, truncated == 1)),
-        Err(e) if is_connection_error(&e) => Err(e.to_string()),
-        Err(_) => key_detail_fallback(&conn, &key, limit).await,
+        Ok((key_type, ttl, size, raw, truncated)) => build_detail(&key, key_type, ttl, size, raw, truncated == 1),
+        Err(e) if is_connection_error(&e) => return Err(e.to_string()),
+        Err(_) => key_detail_fallback(&conn, &key, limit).await?,
+    };
+    if detail.key_type == "stream" {
+        let data = super::streams::load_stream(&conn, &key).await?;
+        detail.size = data.length as usize;
+        detail.value = KeyValue::Stream(data);
     }
+    Ok(detail)
 }
 
 // ─── Scanning ───────────────────────────────────────────────────────────────

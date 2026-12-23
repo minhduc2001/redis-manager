@@ -9,6 +9,7 @@ import type {
   KeyDetail,
   SavedConnection,
   SearchMode,
+  StreamPage,
 } from '$lib/types';
 import { notifyError, notifySuccess, errorText } from './toast';
 
@@ -732,6 +733,57 @@ export async function renameRedisKey(oldKey: string, newKey: string): Promise<bo
       return n;
     });
     await loadKeyDetail(newKey);
+    return true;
+  } catch (e) {
+    notifyError(e);
+    return false;
+  }
+}
+
+// ─── Streams ────────────────────────────────────────────────────────────────
+
+/** Append the next older page to the open stream (newest-first paging). */
+export async function loadOlderStreamEntries(key: string, count = 200): Promise<void> {
+  const d = get(keyDetail);
+  if (!d || d.key !== key || d.value.type !== 'Stream' || !d.value.data.next_before) return;
+  try {
+    const page = await tauriInvoke<StreamPage>('get_stream_entries', { key, before: d.value.data.next_before, count });
+    keyDetail.update((cur) => {
+      if (!cur || cur.key !== key || cur.value.type !== 'Stream') return cur;
+      const data = cur.value.data;
+      return { ...cur, value: { type: 'Stream', data: { ...data, entries: data.entries.concat(page.entries), next_before: page.next_before } } };
+    });
+  } catch (e) {
+    notifyError(e);
+  }
+}
+
+/** XADD with an auto id; `maxlen` trims approximately. Returns success. */
+export async function addStreamEntry(key: string, fields: [string, string][], maxlen?: number): Promise<boolean> {
+  try {
+    const id = await tauriInvoke<string>('stream_add', { key, fields, maxlen: maxlen ?? null });
+    notifySuccess(`Added entry ${id}`);
+    if (get(selectedKey) === key) await loadKeyDetail(key);
+    return true;
+  } catch (e) {
+    notifyError(e);
+    return false;
+  }
+}
+
+/** XDEL one entry; updated locally so loaded older pages are kept. */
+export async function deleteStreamEntry(key: string, id: string): Promise<boolean> {
+  try {
+    const n = await tauriInvoke<number>('stream_delete', { key, ids: [id] });
+    keyDetail.update((cur) => {
+      if (!cur || cur.key !== key || cur.value.type !== 'Stream') return cur;
+      const data = cur.value.data;
+      return {
+        ...cur,
+        size: Math.max(0, cur.size - n),
+        value: { type: 'Stream', data: { ...data, length: Math.max(0, data.length - n), entries: data.entries.filter((e) => e.id !== id) } },
+      };
+    });
     return true;
   } catch (e) {
     notifyError(e);

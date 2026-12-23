@@ -53,7 +53,44 @@ export type KeyValueData =
   | { type: 'List'; data: string[] }
   | { type: 'Set'; data: string[] }
   | { type: 'ZSet'; data: ZSetMember[] }
+  | { type: 'Stream'; data: StreamData }
   | { type: 'Unknown'; data: string };
+
+// ─── Streams ────────────────────────────────────────────────────────────────
+
+export interface StreamEntry {
+  id: string;
+  /** Field/value pairs in insertion order (a field may repeat). */
+  fields: [string, string][];
+}
+
+export interface StreamGroup {
+  name: string;
+  consumers: number;
+  pending: number;
+  last_delivered_id: string;
+  /** Redis 7+ only. */
+  entries_read: number | null;
+  /** Redis 7+ only; null when unknown. */
+  lag: number | null;
+}
+
+export interface StreamData {
+  length: number;
+  first_id: string | null;
+  last_id: string | null;
+  last_generated_id: string | null;
+  groups: StreamGroup[];
+  /** Newest first. */
+  entries: StreamEntry[];
+  /** Pass as `before` to load older entries; null when the oldest is loaded. */
+  next_before: string | null;
+}
+
+export interface StreamPage {
+  entries: StreamEntry[];
+  next_before: string | null;
+}
 
 export interface KeyDetail {
   key: string;
