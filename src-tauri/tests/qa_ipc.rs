@@ -43,6 +43,16 @@ fn qa_lock() -> std::sync::MutexGuard<'static, ()> {
     QA_SERVER.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Serialises the keychain tests. The app serialises its own keychain calls
+/// (`secrets.rs`), but the upgrade test writes a v0.2.0-style value directly;
+/// a credential-store call running beside the app's ones can undo their
+/// changes (Windows), which is exactly what the app's lock prevents.
+static KEYCHAIN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn keychain_lock() -> std::sync::MutexGuard<'static, ()> {
+    KEYCHAIN_TESTS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn host_port(s: &str) -> (String, u16) {
     let (h, p) = s.rsplit_once(':').expect("host:port");
     (h.to_string(), p.parse().expect("port"))
@@ -787,6 +797,7 @@ fn secrets_never_reach_the_webview() {
     if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
         return;
     }
+    let _keychain = keychain_lock();
     let ui = ui();
     let id = format!("qasecret{}", std::process::id());
     let copy = format!("{}copy", id);
@@ -892,6 +903,7 @@ fn saved_password_is_only_sent_to_its_own_server() {
     if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
         return;
     }
+    let _keychain = keychain_lock();
     let ui = ui();
     let id = format!("qaexfil{}", std::process::id());
     let (ssh_id, sent_id) = (format!("{}__ssh", id), format!("{}__sentinel", id));
@@ -1005,6 +1017,7 @@ fn legacy_secret_upgrade_and_rebind_dialog() {
     if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
         return;
     }
+    let _keychain = keychain_lock();
     let ui = ui();
     let id = format!("qalegacy{}", std::process::id());
     let other = format!("{}b", id);
@@ -1083,6 +1096,7 @@ fn keychain_survives_concurrent_commands() {
     if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
         return;
     }
+    let _keychain = keychain_lock();
     let pid = std::process::id();
     let workers: Vec<_> = (0..8)
         .map(|t| {
