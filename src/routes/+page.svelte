@@ -7,6 +7,7 @@
   import KeyBrowser from '$lib/components/KeyBrowser.svelte';
   import KeyDetail from '$lib/components/KeyDetail.svelte';
   import Console from '$lib/components/Console.svelte';
+  import QueuesPanel from '$lib/components/queues/QueuesPanel.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
   import UpdateChecker from '$lib/components/UpdateChecker.svelte';
   import Toaster from '$lib/components/Toaster.svelte';
@@ -32,6 +33,8 @@
   let dragging: 'sidebar' | 'keys' | null = null;
 
   $: if ($rightPanelTab === 'console') consoleMounted = true;
+  let queuesMounted = false;
+  $: if ($rightPanelTab === 'queues') queuesMounted = true;
 
   onMount(async () => {
     try {
@@ -134,10 +137,16 @@
           <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="Ctrl+`">
             <Icons name="terminal" size={12} /> CLI
           </button>
+          <button class="tab" class:on={$rightPanelTab === 'queues'} on:click={() => rightPanelTab.set('queues')} role="tab" aria-selected={$rightPanelTab === 'queues'} title="BullMQ queues">
+            <Icons name="queue" size={12} /> Queues
+          </button>
         </div>
         <div class="tab-body" class:hidden={$rightPanelTab !== 'detail'}><KeyDetail /></div>
         {#if consoleMounted}
           <div class="tab-body" class:hidden={$rightPanelTab !== 'console'}><Console /></div>
+        {/if}
+        {#if queuesMounted}
+          <div class="tab-body" class:hidden={$rightPanelTab !== 'queues'}><QueuesPanel visible={$rightPanelTab === 'queues'} /></div>
         {/if}
       </section>
     </div>
