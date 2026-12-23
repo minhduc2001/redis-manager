@@ -34,6 +34,7 @@
     { value: 'list', label: 'List' },
     { value: 'set', label: 'Set' },
     { value: 'zset', label: 'ZSet' },
+    { value: 'stream', label: 'Stream' },
   ];
 
   // Reflect pattern changes made elsewhere (folder scan, reset) into the input.

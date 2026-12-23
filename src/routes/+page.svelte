@@ -7,6 +7,7 @@
   import KeyBrowser from '$lib/components/KeyBrowser.svelte';
   import KeyDetail from '$lib/components/KeyDetail.svelte';
   import Console from '$lib/components/Console.svelte';
+  import MemoryAnalysis from '$lib/components/MemoryAnalysis.svelte';
   import QueuesPanel from '$lib/components/queues/QueuesPanel.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
   import UpdateChecker from '$lib/components/UpdateChecker.svelte';
@@ -23,6 +24,7 @@
 
   let booting = true;
   let consoleMounted = false;
+  let memoryMounted = false;
   let managerId: string | null = null;
   let manager: ConnectionManager;
   let keyBrowser: KeyBrowser;
@@ -35,6 +37,7 @@
   $: if ($rightPanelTab === 'console') consoleMounted = true;
   let queuesMounted = false;
   $: if ($rightPanelTab === 'queues') queuesMounted = true;
+  $: if ($rightPanelTab === 'memory') memoryMounted = true;
 
   onMount(async () => {
     try {
@@ -137,6 +140,9 @@
           <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="Ctrl+`">
             <Icons name="terminal" size={12} /> CLI
           </button>
+          <button class="tab" class:on={$rightPanelTab === 'memory'} on:click={() => rightPanelTab.set('memory')} role="tab" aria-selected={$rightPanelTab === 'memory'}>
+            <Icons name="bars" size={12} /> Memory
+          </button>
           <button class="tab" class:on={$rightPanelTab === 'queues'} on:click={() => rightPanelTab.set('queues')} role="tab" aria-selected={$rightPanelTab === 'queues'} title="BullMQ queues">
             <Icons name="queue" size={12} /> Queues
           </button>
@@ -144,6 +150,9 @@
         <div class="tab-body" class:hidden={$rightPanelTab !== 'detail'}><KeyDetail /></div>
         {#if consoleMounted}
           <div class="tab-body" class:hidden={$rightPanelTab !== 'console'}><Console /></div>
+        {/if}
+        {#if memoryMounted}
+          <div class="tab-body" class:hidden={$rightPanelTab !== 'memory'}><MemoryAnalysis /></div>
         {/if}
         {#if queuesMounted}
           <div class="tab-body" class:hidden={$rightPanelTab !== 'queues'}><QueuesPanel visible={$rightPanelTab === 'queues'} /></div>

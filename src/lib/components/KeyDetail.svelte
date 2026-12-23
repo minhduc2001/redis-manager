@@ -25,6 +25,7 @@
   import type { HashField, ZSetMember } from '$lib/types';
   import Icons from './Icons.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import StreamView from './StreamView.svelte';
 
   const MAX_HIGHLIGHT = 300_000;
   const PAGE = 200;
@@ -174,7 +175,12 @@
     d?.value.type === 'ZSet'
       ? (d.value.data as ZSetMember[]).filter((r) => !ql || r.member.toLowerCase().includes(ql) || String(r.score).includes(ql))
       : [];
-  $: loadedCount = d && d.value.type !== 'String' && d.value.type !== 'Unknown' ? (d.value.data as unknown[]).length : 0;
+  $: loadedCount =
+    d?.value.type === 'Stream'
+      ? d.value.data.entries.length
+      : d && d.value.type !== 'String' && d.value.type !== 'Unknown'
+        ? (d.value.data as unknown[]).length
+        : 0;
   $: shownCount = d?.value.type === 'Hash' ? hashRows.length : d?.value.type === 'ZSet' ? zRows.length : listRows.length;
 
   // ─── actions ──────────────────────────────────────────
@@ -308,6 +314,7 @@
     if (!d) return '';
     if (d.value.type === 'String') return strVal;
     if (d.value.type === 'Hash') return JSON.stringify(Object.fromEntries((d.value.data as HashField[]).map((r) => [r.field, r.value])), null, 2);
+    if (d.value.type === 'Stream') return JSON.stringify(d.value.data.entries.map((e) => ({ id: e.id, fields: e.fields })), null, 2);
     return JSON.stringify(d.value.data, null, 2);
   }
 
@@ -402,7 +409,7 @@
 
       <div class="meta">
         <span class="chip" title="Size">
-          {d.key_type === 'string' ? fmtBytes(d.size) : `${d.size.toLocaleString()} ${d.key_type === 'hash' ? 'fields' : 'items'}`}
+          {d.key_type === 'string' ? fmtBytes(d.size) : `${d.size.toLocaleString()} ${d.key_type === 'hash' ? 'fields' : d.key_type === 'stream' ? 'entries' : 'items'}`}
         </span>
         {#if editingTtl}
           <span class="ttl-edit">
@@ -457,9 +464,9 @@
             on:keydown={(e) => { if (e.key === 'Escape' && filter) { e.stopPropagation(); filter = ''; } }}
           />
           {#if q}
-            <span class="matches" class:none={(d.value.type === 'String' ? strMatches : shownCount) === 0}>
+            {#if d.value.type !== 'Stream'}<span class="matches" class:none={(d.value.type === 'String' ? strMatches : shownCount) === 0}>
               {#if d.value.type === 'String'}{strMatches} match{strMatches === 1 ? '' : 'es'}{:else}{shownCount} / {loadedCount}{/if}
-            </span>
+            </span>{/if}
             <button class="icon-btn tiny" on:click={() => (filter = '')}><Icons name="close" size={10} /></button>
           {/if}
         </div>
@@ -480,7 +487,7 @@
           <button class="btn btn-sm" on:click={() => copy(valueForCopy(), 'Copied as JSON')} title="Copy loaded items as JSON"><Icons name="copy" size={12} /> Copy</button>
           <button class="btn btn-sm w" on:click={openAdd}>
             <Icons name="plus" size={12} />
-            {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : 'Add member'}
+            {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : d.value.type === 'Stream' ? 'Add entry' : 'Add member'}
           </button>
         {/if}
       </div>
@@ -648,6 +655,9 @@
             <button class="btn btn-sm" on:click={() => (limit += PAGE * 2)}>Show more ({limit.toLocaleString()} of {shownCount.toLocaleString()})</button>
           </div>
         {/if}
+
+      {:else if d.value.type === 'Stream'}
+        <StreamView detail={d} {filter} bind:adding readOnly={$activeReadOnly} />
 
       {:else}
         <div class="unsupported">

@@ -137,6 +137,10 @@
     <path d="M4 20V11a8 8 0 0 1 16 0v9" /><path d="M9 20v-6a3 3 0 0 1 6 0v6" />
   {:else if name === 'grip'}
     <circle cx="9" cy="6" r="1" /><circle cx="9" cy="12" r="1" /><circle cx="9" cy="18" r="1" /><circle cx="15" cy="6" r="1" /><circle cx="15" cy="12" r="1" /><circle cx="15" cy="18" r="1" />
+  {:else if name === 'bars'}
+    <path d="M3 3v18h18" /><path d="M7 16h8" /><path d="M7 11h12" /><path d="M7 6h3" />
+  {:else if name === 'stop'}
+    <rect x="6" y="6" width="12" height="12" rx="1.5" />
   {/if}
 </svg>
 
