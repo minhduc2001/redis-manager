@@ -991,3 +991,134 @@ fn tls_through_ssh_verifies_the_redis_host_name() {
     let verified = ui.call("connect_redis", json!({ "id": "v", "name": "v", "url": target, "options": { "ssh": ssh, "tls": { "caFile": format!("{}/ca.crt", dir) } } }));
     assert!(verified.is_ok(), "{:?}", verified);
 }
+
+/// Upgrade from v0.2.0: the keychain holds a plain password (no binding). It is
+/// unusable until the start-up pass binds it to its saved connection; then the
+/// connection works, and a second (or a crafted) legacy bind moves nothing.
+/// Plus the native rebind dialog: it names the host really connected to, and a
+/// list naming one secret twice is refused before any dialog.
+/// Only keychain ids created and deleted here (REDIS_MANAGER_KEYCHAIN_TEST=1);
+/// the upgrade part also needs the senior env's password-protected master
+/// (127.0.0.1:6411, RM_IT_SENTINEL_MASTER_PASSWORD).
+#[test]
+fn legacy_secret_upgrade_and_rebind_dialog() {
+    if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
+        return;
+    }
+    let ui = ui();
+    let id = format!("qalegacy{}", std::process::id());
+    let other = format!("{}b", id);
+    struct Cleanup<'a>(&'a Ui, Vec<String>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            for i in &self.1 {
+                let _ = self.0.call("secret_delete", json!({ "id": i }));
+            }
+        }
+    }
+    let _cleanup = Cleanup(&ui, vec![id.clone(), other.clone()]);
+    // What v0.2.0 wrote: the bare password under the same keychain name.
+    let write_plain = |id: &str, pw: &str| {
+        keyring::Entry::new("com.redis-manager.app", &format!("connection:{}", id)).unwrap().set_password(pw).unwrap();
+    };
+
+    // Rebind dialog: what it shows, and duplicates.
+    let canary = format!("dialog-canary-{}", std::process::id());
+    ui.ok("secret_store", json!({ "id": id, "secret": canary, "target": { "url": "prod.internal:6379" } }));
+    ui.ok("secret_store", json!({ "id": other, "secret": canary, "target": { "url": "prod.internal:6379" } }));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let declining = {
+        let asked = asked.clone();
+        ui_with(move |b| b.manage(redis_manager_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
+    };
+    let spoof = "redis://prod.internal:6379@evil.invalid:6379";
+    assert!(declining.call("secret_rebind", json!({ "items": [{ "id": id, "target": { "url": spoof } }] })).is_err());
+    let shown = asked.lock().unwrap().pop().expect("dialog shown");
+    assert!(shown.contains("evil.invalid:6379") && !shown.contains("prod.internal"), "dialog must name the real host: {}", shown);
+    let dup = json!({ "items": [
+        { "id": id, "target": { "url": "prod.internal:6380" } },
+        { "id": other, "target": { "url": "prod.internal:6380" } },
+        { "id": id, "target": { "url": "evil.invalid:6379" } },
+    ] });
+    let err = declining.call("secret_rebind", dup).unwrap_err();
+    assert!(err.contains("one server only"), "{}", err);
+    assert!(asked.lock().unwrap().is_empty(), "no dialog for a list naming a secret twice");
+
+    let Some(master_pw) = env("RM_IT_SENTINEL_MASTER_PASSWORD") else { return };
+    let master = "127.0.0.1:6411";
+    let saved = json!({ "url": master });
+    write_plain(&id, &master_pw);
+    assert_eq!(ui.ok("secret_exists", json!({ "id": id })), true);
+    // Before the start-up pass: refused with a clear message, never sent anywhere.
+    let connect = json!({ "id": id, "name": "legacy", "url": master, "useSavedPassword": true });
+    let err = ui.call("connect_redis", connect.clone()).unwrap_err();
+    assert!(err.contains("not linked to a server yet"), "{}", err);
+    // The start-up pass (bindLegacySecrets) binds it to the saved connection's own target...
+    assert_eq!(ui.ok("secret_bind_legacy", json!({ "id": id, "target": saved })), true);
+    // ...and the saved connection works.
+    ui.ok("connect_redis", connect);
+    ui.ok("set_active_connection", json!({ "id": id }));
+    assert!(ui.cli("DBSIZE").is_ok());
+    ui.ok("disconnect_redis", json!({ "id": id }));
+    // Repeating it (a second start, or a script with another target) moves nothing.
+    let rogue = Rogue::new();
+    let r = rogue.addr.to_string();
+    assert_eq!(ui.ok("secret_bind_legacy", json!({ "id": id, "target": saved })), false);
+    assert_eq!(ui.ok("secret_bind_legacy", json!({ "id": id, "target": { "url": r } })), false);
+    let err = ui.call("test_connection", json!({ "url": r, "savedId": id })).unwrap_err();
+    assert!(err.contains("different server"), "{}", err);
+    let (connections, received) = rogue.finish();
+    assert!(connections == 0 && !received.contains(&master_pw), "{} {:?}", connections, received);
+    // Still bound to the master after all that.
+    assert!(ui.call("test_connection", json!({ "url": master, "savedId": id })).is_ok());
+}
+
+/// Keychain calls made at the same time (several connections opening, a save
+/// while another connects) must not see "no entry" for a secret that exists, or
+/// leave a deleted secret behind. Windows' credential store answers "not found"
+/// at random to concurrent calls from one process unless they are serialised.
+/// Only keychain ids created and deleted here (REDIS_MANAGER_KEYCHAIN_TEST=1).
+#[test]
+fn keychain_survives_concurrent_commands() {
+    if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
+        return;
+    }
+    let pid = std::process::id();
+    let workers: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let ui = ui();
+                let mut errors = Vec::new();
+                for i in 0..40 {
+                    let id = format!("qaconc{}t{}i{}", pid, t, i);
+                    let target = json!({ "url": "redis.invalid:6379" });
+                    ui.ok("secret_store", json!({ "id": id, "secret": "v", "target": target }));
+                    for _ in 0..3 {
+                        if ui.ok("secret_exists", json!({ "id": id })) != true {
+                            errors.push(format!("{}: saved secret not found", id));
+                        }
+                    }
+                    ui.ok("secret_delete", json!({ "id": id }));
+                    if ui.ok("secret_exists", json!({ "id": id })) != false {
+                        errors.push(format!("{}: deleted secret still there", id));
+                        let _ = ui.call("secret_delete", json!({ "id": id }));
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+    let mut errors: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+    // Checked again one at a time (reliable): nothing may be left behind.
+    let ui = ui();
+    for t in 0..8 {
+        for i in 0..40 {
+            let id = format!("qaconc{}t{}i{}", pid, t, i);
+            if ui.ok("secret_exists", json!({ "id": id })) != false {
+                errors.push(format!("{}: left in the keychain after secret_delete", id));
+                ui.ok("secret_delete", json!({ "id": id }));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{} keychain errors under concurrency, e.g. {:?}", errors.len(), &errors[..errors.len().min(4)]);
+}
