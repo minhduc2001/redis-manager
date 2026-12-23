@@ -946,6 +946,7 @@ mod tests {
     async fn integration_scan_and_detail() {
         use crate::redis_client::Auth;
         let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
+        let _serial = crate::test_support::REDIS_TEST_URL_LOCK.lock().await;
         let st = RedisState::new();
         st.connect("t", "t", &url, Auth::default()).await.unwrap();
         let conn = st.get_active_connection().await.unwrap();

@@ -3,6 +3,8 @@ mod commands;
 mod secrets;
 mod conn_options;
 mod ssh_tunnel;
+#[cfg(test)]
+mod test_support;
 
 use redis_client::RedisState;
 use commands::connection::*;
