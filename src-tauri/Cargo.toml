@@ -27,6 +27,10 @@ russh = { version = "0.67", default-features = false, features = ["ring", "ciphe
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 
+[dev-dependencies]
+# Mock runtime: the QA tests invoke the real command handler through IPC.
+tauri = { version = "2", features = ["test"] }
+
 # Connection passwords live in the OS credential store, never in the webview's storage.
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

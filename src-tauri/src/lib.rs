@@ -13,20 +13,10 @@ use commands::bullmq::*;
 use commands::analysis::{cancel_memory_analysis, get_memory_analysis_result, start_memory_analysis, AnalysisState};
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_process::init())
-        .setup(|app| {
-            use tauri::Manager;
-            if let Ok(dir) = app.path().app_config_dir() {
-                ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));
-            }
-            #[cfg(desktop)]
-            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
-            Ok(())
-        })
+/// Managed state and the command handler: every command the webview can invoke.
+/// Public so the IPC tests (`tests/qa_ipc.rs`) drive exactly the same handler.
+pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder
         .manage(RedisState::new())
         .manage(AnalysisState::default())
         .invoke_handler(tauri::generate_handler![
@@ -81,6 +71,22 @@ pub fn run() {
             get_keyspace,
             ssh_forget_host_key,
         ])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    with_commands(tauri::Builder::default())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .setup(|app| {
+            use tauri::Manager;
+            if let Ok(dir) = app.path().app_config_dir() {
+                ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));
+            }
+            #[cfg(desktop)]
+            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

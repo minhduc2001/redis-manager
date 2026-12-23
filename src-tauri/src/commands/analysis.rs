@@ -711,8 +711,8 @@ fn same_connection(a: &ConnectionEntry, b: &ConnectionEntry) -> bool {
 }
 
 #[tauri::command]
-pub async fn start_memory_analysis(
-    app: AppHandle,
+pub async fn start_memory_analysis<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, RedisState>,
     jobs: State<'_, AnalysisState>,
     options: Option<AnalysisOptions>,
