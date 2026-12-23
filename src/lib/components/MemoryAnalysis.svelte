@@ -395,11 +395,11 @@
         <div class="ptable">
           <div class="pthead">
             <span class="c-name">Prefix</span>
-            <button class="c-pct sortable" class:on={sortBy === 'bytes'} on:click={() => (sortBy = 'bytes')}>% memory</button>
+            <button class="c-pct sortable opt-pct" class:on={sortBy === 'bytes'} on:click={() => (sortBy = 'bytes')}>% memory</button>
             <button class="c-num sortable" class:on={sortBy === 'keys'} on:click={() => (sortBy = 'keys')}>Keys</button>
             <button class="c-num sortable" class:on={sortBy === 'bytes'} on:click={() => (sortBy = 'bytes')}>Memory</button>
-            <span class="c-num">Avg</span>
-            <span class="c-num" title="Keys without an expiry">No TTL</span>
+            <span class="c-num opt-avg">Avg</span>
+            <span class="c-num opt-ttl" title="Keys without an expiry">No TTL</span>
             <span class="c-type">Type</span>
             <span class="c-act"></span>
           </div>
@@ -411,15 +411,15 @@
               <span class="c-name">
                 <span class="nm" class:pseudo={n.kind !== 'prefix'}>
                   {#if drillable(n)}<Icons name="folder" size={12} />{:else if n.kind === 'prefix'}<Icons name="folder" size={12} className="dim" />{:else}<Icons name="layers" size={12} className="dim" />{/if}
-                  <span class="label mono">{rowLabel(n)}</span>
+                  <span class="label mono" title={n.kind === 'prefix' ? n.prefix : n.name}>{rowLabel(n)}</span>
                 </span>
-                <span class="track"><span class="fill" style="width: {Math.max(p, 0.3)}%"></span></span>
+                <span class="track" title="{fmtPct(p)} of memory"><span class="fill" style="width: {Math.max(p, 0.3)}%"></span></span>
               </span>
-              <span class="c-pct num">{fmtPct(p)}</span>
+              <span class="c-pct num opt-pct">{fmtPct(p)}</span>
               <span class="c-num num">{fmtNum(n.keys)}</span>
               <span class="c-num num strong">{fmtBytes(n.bytes)}</span>
-              <span class="c-num num muted">{fmtBytes(n.keys ? Math.round(n.bytes / n.keys) : 0)}</span>
-              <span class="c-num num" class:muted={n.no_ttl === 0}>{fmtPct(pct(n.no_ttl, n.keys))}</span>
+              <span class="c-num num muted opt-avg">{fmtBytes(n.keys ? Math.round(n.bytes / n.keys) : 0)}</span>
+              <span class="c-num num opt-ttl" class:muted={n.no_ttl === 0}>{fmtPct(pct(n.no_ttl, n.keys))}</span>
               <span class="c-type">
                 {#if n.types[0]}<span class="type-tag {typeClass(n.types[0].key_type)}" title={n.types.map((t) => `${t.key_type}: ${fmtNum(t.keys)} keys, ${fmtBytes(t.bytes)}`).join('\n')}>{n.types[0].key_type}</span>{/if}
               </span>
@@ -449,21 +449,21 @@
             <span class="c-name">Key</span>
             <span class="c-type">Type</span>
             <span class="c-num">Memory</span>
-            <span class="c-pct">% memory</span>
-            <span class="c-ttl">TTL</span>
-            {#if multiNode}<span class="c-node">Node</span>{/if}
+            <span class="c-pct opt-pct">% memory</span>
+            <span class="c-ttl opt-ttl">TTL</span>
+            {#if multiNode}<span class="c-node opt-node">Node</span>{/if}
           </div>
           {#each topShown as k, i (k.key)}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div class="ptr drill" on:click={() => openKey(k.key)} title="Open {k.key}">
               <span class="c-rank num muted">{i + 1}</span>
-              <span class="c-name mono key">{k.key}</span>
+              <span class="c-name mono key" title={k.key}>{k.key}</span>
               <span class="c-type"><span class="type-tag {typeClass(k.key_type)}">{k.key_type}</span></span>
               <span class="c-num num strong">{fmtBytes(k.bytes)}</span>
-              <span class="c-pct num muted">{fmtPct(pct(k.bytes, totalBytes))}</span>
-              <span class="c-ttl muted">{k.no_ttl ? 'none' : 'yes'}</span>
-              {#if multiNode}<span class="c-node mono muted">{k.node}</span>{/if}
+              <span class="c-pct num muted opt-pct">{fmtPct(pct(k.bytes, totalBytes))}</span>
+              <span class="c-ttl muted opt-ttl">{k.no_ttl ? 'none' : 'yes'}</span>
+              {#if multiNode}<span class="c-node mono muted opt-node">{k.node}</span>{/if}
             </div>
           {/each}
           {#if topKeys.length === 0}<div class="none">No keys</div>{/if}
@@ -477,7 +477,7 @@
 </div>
 
 <style>
-  .ma { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-app); }
+  .ma { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-app); container-type: inline-size; }
 
   .controls {
     display: flex;
@@ -570,7 +570,7 @@
   .ptr:hover { background: var(--bg-hover); }
   .ptr.drill { cursor: pointer; }
 
-  .c-name { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; justify-content: center; }
+  .c-name { flex: 1; min-width: 120px; display: flex; flex-direction: column; gap: 3px; justify-content: center; }
   .c-pct { width: 64px; flex-shrink: 0; text-align: right; }
   .c-num { width: 76px; flex-shrink: 0; text-align: right; }
   .c-type { width: 54px; flex-shrink: 0; display: flex; justify-content: flex-start; }
@@ -580,6 +580,15 @@
   .c-ttl { width: 38px; flex-shrink: 0; font-size: 11px; }
   .c-node { width: 130px; flex-shrink: 0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pthead .c-name { display: block; }
+  /* Narrow panel: drop secondary columns so the name keeps its room. */
+  @container (max-width: 640px) {
+    .opt-avg, .opt-node { display: none; }
+  }
+  @container (max-width: 540px) {
+    .opt-ttl, .opt-pct { display: none; }
+    .c-num { width: 66px; }
+    .pthead, .ptr { gap: 8px; }
+  }
 
   .nm { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-secondary); }
   .nm .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }

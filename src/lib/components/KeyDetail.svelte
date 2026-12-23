@@ -35,10 +35,13 @@
     (s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+  /** Match on the raw text, then escape each piece (never matches inside an entity like &amp;). */
   function highlightText(text: string, q: string): string {
-    const t = esc(text);
-    if (!q) return t;
-    return t.replace(new RegExp(`(${reEsc(esc(q))})`, 'gi'), '<mark>$1</mark>');
+    if (!q) return esc(text);
+    return (text ?? '')
+      .split(new RegExp(`(${reEsc(q)})`, 'gi'))
+      .map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)))
+      .join('');
   }
   function highlightHtml(html: string, q: string): string {
     if (!q) return html;

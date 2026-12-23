@@ -883,15 +883,21 @@ export async function renameRedisKey(oldKey: string, newKey: string): Promise<bo
 export async function loadOlderStreamEntries(key: string, count = 200): Promise<void> {
   const d = get(keyDetail);
   if (!d || d.key !== key || d.value.type !== 'Stream' || !d.value.data.next_before) return;
+  const before = d.value.data.next_before;
+  const seq = detailSeq;
   try {
-    const page = await tauriInvoke<StreamPage>('get_stream_entries', { key, before: d.value.data.next_before, count });
+    const page = await tauriInvoke<StreamPage>('get_stream_entries', { key, before, count });
     keyDetail.update((cur) => {
-      if (!cur || cur.key !== key || cur.value.type !== 'Stream') return cur;
+      // Drop a stale page: the key was reloaded / changed, or another page already landed.
+      if (seq !== detailSeq || !cur || cur.key !== key || cur.value.type !== 'Stream') return cur;
       const data = cur.value.data;
-      return { ...cur, value: { type: 'Stream', data: { ...data, entries: data.entries.concat(page.entries), next_before: page.next_before } } };
+      if (data.next_before !== before) return cur;
+      const have = new Set(data.entries.map((e) => e.id));
+      const fresh = page.entries.filter((e) => !have.has(e.id));
+      return { ...cur, value: { type: 'Stream', data: { ...data, entries: data.entries.concat(fresh), next_before: page.next_before } } };
     });
   } catch (e) {
-    notifyError(e);
+    if (seq === detailSeq) notifyError(e);
   }
 }
 

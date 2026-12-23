@@ -52,10 +52,13 @@
   const esc = (s: string) =>
     (s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  function hl(text: string, query: string): string {
-    const t = esc(text);
-    if (!query) return t;
-    return t.replace(new RegExp(`(${reEsc(esc(query))})`, 'gi'), '<mark>$1</mark>');
+  /** Match on the raw text, then escape each piece (never matches inside an entity like &amp;). */
+  function hl(text: string, q: string): string {
+    if (!q) return esc(text);
+    return (text ?? '')
+      .split(new RegExp(`(${reEsc(q)})`, 'gi'))
+      .map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)))
+      .join('');
   }
   function matches(e: StreamEntry, query: string) {
     return e.id.includes(query) || e.fields.some(([f, v]) => f.toLowerCase().includes(query) || v.toLowerCase().includes(query));
@@ -197,7 +200,7 @@
               <div class="gc mono selectable" title={g.name}>{g.name}</div>
               <div class="gc num">{g.consumers.toLocaleString()}</div>
               <div class="gc num" class:warn={g.pending > 0}>{g.pending.toLocaleString()}</div>
-              <div class="gc mono selectable">{g.last_delivered_id}</div>
+              <div class="gc mono selectable" title={g.last_delivered_id}>{g.last_delivered_id}</div>
               <div class="gc num" class:warn={(g.lag ?? 0) > 0}>{lagText(g.lag, g.entries_read)}</div>
             {/each}
           </div>
@@ -242,7 +245,7 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="tr" class:open={expanded === e.id} on:click={() => (expanded = expanded === e.id ? null : e.id)}>
-          <span class="c-id cell mono">{@html hl(e.id, filter.trim())}</span>
+          <span class="c-id cell mono" title="{e.id}  {idTime(e.id)}">{@html hl(e.id, filter.trim())}</span>
           <span class="c-time cell muted">{idTime(e.id)}</span>
           {#if expanded === e.id}
             <pre class="c-fields cell full selectable">{@html highlightJson(JSON.stringify(entryObject(e), null, 2))}</pre>
@@ -287,7 +290,7 @@
 {/if}
 
 <style>
-  .sv { display: flex; flex-direction: column; gap: 10px; }
+  .sv { display: flex; flex-direction: column; gap: 10px; container-type: inline-size; min-width: 0; }
   .facts {
     display: flex;
     flex-wrap: wrap;
@@ -330,8 +333,12 @@
 
   .grid.groups {
     display: grid;
-    grid-template-columns: minmax(100px, 1.4fr) 80px 80px minmax(120px, 1.2fr) 70px;
+    grid-template-columns: minmax(90px, 1.4fr) 76px 70px minmax(110px, 1.2fr) 56px;
     font-size: 12px;
+  }
+  @container (max-width: 460px) {
+    .grid.groups { grid-template-columns: minmax(70px, 1fr) 64px 58px minmax(90px, 1fr) 44px; }
+    .gh, .gc { padding-left: 6px; padding-right: 6px; }
   }
   .gh { padding: 5px 10px; font-size: 10.5px; color: var(--text-muted); border-bottom: 1px solid var(--border); }
   .gc { padding: 6px 10px; border-bottom: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -367,7 +374,12 @@
   .tr.open { background: var(--bg-raised); }
   .c-id { width: 168px; flex-shrink: 0; }
   .c-time { width: 150px; flex-shrink: 0; }
-  .c-fields { flex: 1; min-width: 0; }
+  .c-fields { flex: 1; min-width: 100px; }
+  /* Narrow panel: the time moves into the ID tooltip. */
+  @container (max-width: 560px) {
+    .c-time { display: none; }
+    .c-id { width: 150px; }
+  }
   .c-act { display: flex; gap: 1px; flex-shrink: 0; align-self: center; visibility: hidden; width: 72px; justify-content: flex-end; }
   .tr:hover .c-act, .c-act:has(:global(.armed)) { visibility: visible; }
   .cell {
