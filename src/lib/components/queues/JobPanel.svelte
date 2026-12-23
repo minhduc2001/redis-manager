@@ -20,12 +20,22 @@
   let missing = false;
   let error: string | null = null;
   let seq = 0;
+  /** Sequence number of the request whose answer is on screen. */
+  let shownSeq = 0;
   let el: HTMLElement;
 
   $: load(jobId, rev);
 
   async function load(id: string, _rev: number) {
     const my = ++seq;
+    // Another job: drop the old one at once so its state and buttons never
+    // show under the new id. Same job (reload after an action): keep the
+    // content, but actions stay disabled until this request answers.
+    if (job && job.id !== id) {
+      job = null;
+      missing = false;
+      error = null;
+    }
     try {
       const res = await getJob(queue, id);
       if (my !== seq) return;
@@ -34,9 +44,15 @@
       error = null;
     } catch (e) {
       if (my !== seq) return;
+      job = null;
       error = errorText(e);
+    } finally {
+      if (my === seq) shownSeq = my;
     }
   }
+
+  /** Actions only for the job that is actually displayed and up to date. */
+  $: ready = !!job && job.id === jobId && shownSeq === seq;
 
   // Fields shown in dedicated sections; everything else goes to "Other fields".
   const KNOWN = new Set([
@@ -113,19 +129,19 @@
     <div class="ident">
       <div class="line">
         <span class="id mono">#{jobId}</span>
-        {#if job}<span class="badge state s-{job.state}">{job.state}</span>{/if}
+        {#if job && job.id === jobId}<span class="badge state s-{job.state}">{job.state}</span>{/if}
       </div>
       <div class="name truncate">{f.name ?? ''}</div>
     </div>
     <div class="spacer"></div>
-    {#if job && canAct}
+    {#if job && job.id === jobId && canAct}
       {#if job.state === 'failed'}
-        <button class="btn btn-sm" on:click={() => onRetry(jobId)} disabled={busy}><Icons name="retry" size={12} /> Retry</button>
+        <button class="btn btn-sm" on:click={() => job && ready && onRetry(job.id)} disabled={busy || !ready}><Icons name="retry" size={12} /> Retry</button>
       {:else if job.state === 'delayed'}
-        <button class="btn btn-sm" on:click={() => onPromote(jobId)} disabled={busy}><Icons name="promote" size={12} /> Promote</button>
+        <button class="btn btn-sm" on:click={() => job && ready && onPromote(job.id)} disabled={busy || !ready}><Icons name="promote" size={12} /> Promote</button>
       {/if}
       {#if job.state !== 'active'}
-        <button class="icon-btn danger" title="Remove job" on:click={() => onRemove(jobId)} disabled={busy}><Icons name="trash" size={13} /></button>
+        <button class="icon-btn danger" title="Remove job" on:click={() => job && ready && onRemove(job.id)} disabled={busy || !ready}><Icons name="trash" size={13} /></button>
       {/if}
     {/if}
     {#if job}

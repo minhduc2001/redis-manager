@@ -41,15 +41,15 @@ export type JobState =
   | 'completed'
   | 'failed';
 
-export const JOB_STATES: { id: JobState; label: string; count: keyof QueueCounts }[] = [
-  { id: 'wait', label: 'Waiting', count: 'wait' },
-  { id: 'active', label: 'Active', count: 'active' },
-  { id: 'paused', label: 'Paused', count: 'paused' },
-  { id: 'prioritized', label: 'Prioritized', count: 'prioritized' },
-  { id: 'delayed', label: 'Delayed', count: 'delayed' },
-  { id: 'waiting-children', label: 'Children', count: 'waiting_children' },
-  { id: 'completed', label: 'Completed', count: 'completed' },
-  { id: 'failed', label: 'Failed', count: 'failed' },
+export const JOB_STATES: { id: JobState; label: string; short: string; count: keyof QueueCounts }[] = [
+  { id: 'wait', label: 'Waiting', short: 'Wait', count: 'wait' },
+  { id: 'active', label: 'Active', short: 'Active', count: 'active' },
+  { id: 'paused', label: 'Paused', short: 'Paused', count: 'paused' },
+  { id: 'prioritized', label: 'Prioritized', short: 'Prio', count: 'prioritized' },
+  { id: 'delayed', label: 'Delayed', short: 'Delayed', count: 'delayed' },
+  { id: 'waiting-children', label: 'Waiting children', short: 'Children', count: 'waiting_children' },
+  { id: 'completed', label: 'Completed', short: 'Done', count: 'completed' },
+  { id: 'failed', label: 'Failed', short: 'Failed', count: 'failed' },
 ];
 
 export interface JobSummary {

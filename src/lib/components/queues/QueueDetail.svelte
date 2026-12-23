@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { activeReadOnly } from '$lib/stores/redis';
   import { notifyError, notifySuccess, errorText } from '$lib/stores/toast';
   import {
@@ -52,7 +52,50 @@
   $: pages = data ? Math.max(1, Math.ceil(data.total / PAGE)) : 1;
   $: stale = data !== null && tabCount !== undefined && tabCount !== data.total;
   $: isBull = queue.kind === 'bull';
-  $: states = JOB_STATES.filter((s) => !isBull || (s.id !== 'prioritized' && s.id !== 'waiting-children'));
+  // Paused / prioritized / waiting-children tabs only appear when they hold jobs
+  // (or are selected), which keeps the usual row to five tabs.
+  const OPTIONAL: JobState[] = ['paused', 'prioritized', 'waiting-children'];
+  $: states = JOB_STATES.filter((s) => {
+    if (isBull && (s.id === 'prioritized' || s.id === 'waiting-children')) return false;
+    if (!OPTIONAL.includes(s.id) || s.id === tab) return true;
+    return !counts || (counts[s.count] as number) > 0;
+  });
+
+  // ─── Responsive layout ────────────────────────────────────────────────────
+  let dw = 0;
+  $: narrow = dw > 0 && dw < 540;
+  $: compactTabs = dw > 0 && dw < 720;
+
+  let tabsEl: HTMLDivElement;
+  let canLeft = false;
+  let canRight = false;
+  function updateCues() {
+    if (!tabsEl) return;
+    canLeft = tabsEl.scrollLeft > 1;
+    canRight = tabsEl.scrollLeft + tabsEl.clientWidth < tabsEl.scrollWidth - 1;
+  }
+  function scrollTabs(dir: number) {
+    tabsEl?.scrollBy({ left: dir * tabsEl.clientWidth * 0.6, behavior: 'smooth' });
+  }
+  /** Keeps the selected state tab fully visible inside the scrolling row. */
+  function revealActive() {
+    const el = tabsEl?.querySelector<HTMLElement>('.tab.on');
+    if (!el) return updateCues();
+    const pad = 28; // room for the arrow cue
+    const left = el.offsetLeft;
+    const right = left + el.offsetWidth;
+    if (left - pad < tabsEl.scrollLeft) tabsEl.scrollLeft = Math.max(0, left - pad);
+    else if (right + pad > tabsEl.scrollLeft + tabsEl.clientWidth) tabsEl.scrollLeft = right + pad - tabsEl.clientWidth;
+    updateCues();
+  }
+  $: tab, states, compactTabs, dw, tick().then(revealActive);
+
+  let ro: ResizeObserver | null = null;
+  onMount(() => {
+    ro = new ResizeObserver(updateCues);
+    if (tabsEl) ro.observe(tabsEl);
+  });
+  onDestroy(() => ro?.disconnect());
 
   $: load(tab, page);
 
@@ -172,18 +215,20 @@
   $: actionNote = !queue.actions ? queue.actions_note : $activeReadOnly ? 'Read-only connection: actions are disabled.' : null;
 </script>
 
-<div class="detail">
+<div class="detail" bind:clientWidth={dw}>
   <div class="head">
-    <button class="icon-btn" on:click={onBack} title="All queues"><Icons name="arrow-left" size={14} /></button>
-    <div class="ident">
-      <div class="qname">
-        <span class="n truncate">{queue.name}</span>
-        {#if counts?.is_paused}<span class="badge badge-warn">paused</span>{/if}
-        {#if isBull}<span class="badge badge-neutral">bull</span>{/if}
+    <div class="id-row">
+      <button class="icon-btn" on:click={onBack} title="All queues"><Icons name="arrow-left" size={14} /></button>
+      <div class="ident" title="{queue.prefix}:{queue.name} · {queue.version ?? 'version unknown'}">
+        <div class="qname">
+          <span class="n truncate">{queue.name}</span>
+          {#if counts?.is_paused}<span class="badge badge-warn">paused</span>{/if}
+          {#if isBull}<span class="badge badge-neutral">bull</span>{/if}
+        </div>
+        <div class="prefix truncate">{queue.prefix}:{queue.name} · {queue.version ?? 'version unknown'}</div>
       </div>
-      <div class="prefix truncate">{queue.prefix}:{queue.name} · {queue.version ?? 'version unknown'}</div>
     </div>
-    <div class="spacer"></div>
+    <div class="tools">
     <form class="search" on:submit|preventDefault={search}>
       <Icons name="search" size={12} />
       <input placeholder="Job id" bind:value={searchId} spellcheck="false" />
@@ -197,20 +242,29 @@
       <button class="btn btn-sm" on:click={openClean} disabled={busy} title="Remove old completed / failed jobs"><Icons name="eraser" size={12} /> Clean</button>
     {/if}
     <button class="icon-btn" on:click={reload} title="Refresh"><Icons name="refresh" size={13} /></button>
+    </div>
   </div>
 
   {#if actionNote}
-    <div class="note"><Icons name="info" size={12} /> {actionNote}</div>
+    <div class="note"><Icons name="info" size={12} /> <span>{actionNote}</span></div>
   {/if}
 
-  <div class="tabs" role="tablist">
-    {#each states as s (s.id)}
-      {@const n = counts ? (counts[s.count] as number) : undefined}
-      <button class="tab" class:on={tab === s.id} role="tab" aria-selected={tab === s.id} on:click={() => setTab(s.id)}>
-        {s.label}
-        <span class="cnt" class:err={s.id === 'failed' && (n ?? 0) > 0} class:zero={!n}>{fmtCount(n)}</span>
-      </button>
-    {/each}
+  <div class="tabs-wrap">
+    {#if canLeft}
+      <button class="scroll-cue left" on:click={() => scrollTabs(-1)} title="More states" tabindex="-1"><Icons name="chevron-right" size={12} /></button>
+    {/if}
+    <div class="tabs" class:compact={compactTabs} role="tablist" bind:this={tabsEl} on:scroll={updateCues}>
+      {#each states as s (s.id)}
+        {@const n = counts ? (counts[s.count] as number) : undefined}
+        <button class="tab" class:on={tab === s.id} role="tab" aria-selected={tab === s.id} on:click={() => setTab(s.id)} title={s.label}>
+          {compactTabs ? s.short : s.label}
+          <span class="cnt" class:err={s.id === 'failed' && (n ?? 0) > 0} class:zero={!n}>{fmtCount(n)}</span>
+        </button>
+      {/each}
+    </div>
+    {#if canRight}
+      <button class="scroll-cue right" on:click={() => scrollTabs(1)} title="More states" tabindex="-1"><Icons name="chevron-right" size={12} /></button>
+    {/if}
   </div>
 
   <div class="list">
@@ -219,14 +273,16 @@
     {:else if data && data.jobs.length === 0}
       <div class="empty">{loading ? 'Loading…' : 'No jobs in this state.'}</div>
     {:else if data}
-      <table>
+      <table class:narrow>
         <thead>
           <tr>
             <th class="id">Id</th>
             <th>Name</th>
             <th class="time">{timeLabel}</th>
-            <th class="att" title="Attempts made">Att.</th>
-            <th class="info">{tab === 'failed' ? 'Reason' : tab === 'prioritized' ? 'Priority' : 'Progress'}</th>
+            {#if !narrow}
+              <th class="att" title="Attempts made">Att.</th>
+              <th class="info">{tab === 'failed' ? 'Reason' : tab === 'prioritized' ? 'Priority' : 'Progress'}</th>
+            {/if}
             {#if canAct}<th class="acts"></th>{/if}
           </tr>
         </thead>
@@ -235,18 +291,23 @@
             {@const t = timeCol(j)}
             <tr class:sel={openId === j.id} class:missing={!j.exists} on:click={() => (openId = j.id)}>
               <td class="id mono truncate" title={j.id}>{j.id}</td>
-              <td class="truncate" title={j.name ?? ''}>{j.exists ? (j.name ?? '–') : 'job hash missing'}</td>
-              <td class="time" title={absTime(t)}>{relTime(t, now)}</td>
-              <td class="att mono">{j.attempts_made ?? 0}</td>
-              <td class="info truncate" title={tab === 'failed' ? (j.failed_reason ?? '') : ''}>
-                {#if tab === 'failed'}
-                  <span class="text-error">{j.failed_reason ?? ''}</span>
-                {:else if tab === 'prioritized'}
-                  {j.priority ?? ''}
-                {:else}
-                  <span class="mono">{j.progress && j.progress !== '0' ? j.progress : ''}</span>
-                {/if}
+              <td class="truncate" title={narrow && tab === 'failed' ? `${j.name ?? ''}\n${j.failed_reason ?? ''}` : (j.name ?? '')}>
+                {j.exists ? (j.name ?? '–') : 'job hash missing'}
+                {#if narrow && tab === 'failed' && j.failed_reason}<div class="reason truncate text-error">{j.failed_reason}</div>{/if}
               </td>
+              <td class="time" title={absTime(t)}>{relTime(t, now)}</td>
+              {#if !narrow}
+                <td class="att mono">{j.attempts_made ?? 0}</td>
+                <td class="info truncate" title={tab === 'failed' ? (j.failed_reason ?? '') : ''}>
+                  {#if tab === 'failed'}
+                    <span class="text-error">{j.failed_reason ?? ''}</span>
+                  {:else if tab === 'prioritized'}
+                    {j.priority ?? ''}
+                  {:else}
+                    <span class="mono">{j.progress && j.progress !== '0' ? j.progress : ''}</span>
+                  {/if}
+                </td>
+              {/if}
               {#if canAct}
                 <td class="acts" on:click|stopPropagation>
                   {#if tab === 'failed'}
@@ -269,7 +330,7 @@
   </div>
 
   <div class="foot">
-    <span class="text-muted">
+    <span class="text-muted foot-text truncate">
       {#if data}
         {data.total ? `${(page * PAGE + 1).toLocaleString()}–${Math.min(data.total, (page + 1) * PAGE).toLocaleString()} of ${data.total.toLocaleString()}` : '0 jobs'}
         · {tab === 'prioritized' ? 'processing order' : tab === 'delayed' ? 'latest due first' : 'newest first'}
@@ -358,11 +419,27 @@
     flex-direction: column;
     min-height: 0;
   }
+  /* Queue identity and tools share a row when there is room, else wrap. */
   .head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 8px 12px 8px 8px;
+    flex-shrink: 0;
+  }
+  .id-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 12px 8px 8px;
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
     flex-shrink: 0;
   }
   .ident { min-width: 0; }
@@ -408,14 +485,39 @@
     flex-shrink: 0;
   }
 
+  .tabs-wrap {
+    position: relative;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
   .tabs {
+    position: relative;
     display: flex;
     gap: 2px;
     padding: 0 8px;
-    border-bottom: 1px solid var(--border);
     overflow-x: auto;
-    flex-shrink: 0;
+    scrollbar-width: none;
   }
+  .tabs::-webkit-scrollbar { display: none; }
+  /* Solid edge buttons (no gradient) signal more tabs off-screen. */
+  .scroll-cue {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 2;
+    width: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: var(--bg-app);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .scroll-cue:hover { color: var(--text-primary); background: var(--bg-hover); }
+  .scroll-cue.left { left: 0; border-right: 1px solid var(--border-strong); }
+  .scroll-cue.left :global(svg) { transform: rotate(180deg); }
+  .scroll-cue.right { right: 0; border-left: 1px solid var(--border-strong); }
   .tab {
     display: inline-flex;
     align-items: center;
@@ -430,6 +532,8 @@
     white-space: nowrap;
     cursor: pointer;
   }
+  .tabs.compact { gap: 0; padding: 0 4px; }
+  .tabs.compact .tab { padding: 0 6px; gap: 4px; }
   .tab:hover { color: var(--text-primary); }
   .tab.on { color: var(--text-primary); border-bottom-color: var(--accent); }
   .cnt {
@@ -472,6 +576,9 @@
   tbody tr.sel { background: var(--bg-selected); }
   tbody tr.missing td { color: var(--text-faint); }
   td.acts .icon-btn { width: 22px; height: 22px; }
+  table.narrow th.id, table.narrow td.id { width: 64px; padding-left: 10px; }
+  table.narrow th.time, table.narrow td.time { width: 70px; }
+  .reason { font-size: 11px; margin-top: 1px; }
 
   .empty {
     padding: 40px 16px;
@@ -492,6 +599,8 @@
     flex-shrink: 0;
     white-space: nowrap;
   }
+  .foot-text { flex: 1; min-width: 0; }
+  .foot .btn, .pg { flex-shrink: 0; }
   .pg { font-size: 11px; color: var(--text-secondary); }
   .link {
     border: none;
