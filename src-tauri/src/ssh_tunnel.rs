@@ -102,6 +102,15 @@ pub fn forget_host_key(path: &Path, id: &str) -> Result<bool, String> {
     Ok(had)
 }
 
+/// Tests: pin a (fake) fingerprint for a host, under the store lock.
+#[cfg(test)]
+pub fn pin_host_key_for_test(path: &Path, id: &str, fingerprint: &str) {
+    let _g = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_known(path).unwrap_or_default();
+    map.insert(id.to_string(), fingerprint.to_string());
+    save_known(path, &map).unwrap();
+}
+
 fn fingerprint(key: &PublicKeyOrCertificate) -> String {
     match key {
         PublicKeyOrCertificate::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256).to_string(),

@@ -572,7 +572,11 @@ impl RedisState {
     pub async fn get_master_connections(&self) -> Result<Vec<(String, MultiplexedConnection)>, String> {
         let entry = self.get_active_entry().await?;
         match &entry.connection {
-            RedisConnection::Standalone(con) => Ok(vec![(entry.url.clone(), con.clone())]),
+            // The node actually in use (the resolved master for a sentinel connection).
+            RedisConnection::Standalone(con) => {
+                let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+                Ok(vec![(node, con.clone())])
+            }
             RedisConnection::Cluster { masters, .. } => {
                 let mut guard = masters.lock().await;
                 if !guard.is_empty() {
@@ -839,6 +843,12 @@ mod tests {
         std::env::var(name).ok().filter(|v| !v.is_empty())
     }
 
+    /// One known-hosts file for every test of this process (the path is set once).
+    fn it_known_hosts() -> std::path::PathBuf {
+        crate::ssh_tunnel::set_known_hosts_path(std::env::temp_dir().join(format!("rm-it-known-{}.json", std::process::id())));
+        crate::ssh_tunnel::known_hosts_file()
+    }
+
     async fn ping(opened: &Opened) -> String {
         opened.connection.query::<String>(&redis::cmd("PING")).await.unwrap()
     }
@@ -889,10 +899,10 @@ mod tests {
         else {
             return;
         };
-        let known = std::env::temp_dir().join(format!("rm-it-known-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&known);
-        crate::ssh_tunnel::set_known_hosts_path(known.clone());
+        let known = it_known_hosts();
         let (host, port) = split_host_port(&ssh).unwrap();
+        let id = crate::ssh_tunnel::host_id(&host, port);
+        let _ = crate::ssh_tunnel::forget_host_key(&known, &id);
         let ssh_opts = |key: Option<String>| ConnectOptions {
             ssh: Some(SshOptions { host: host.clone(), port, username: user.clone(), private_key_path: key }),
             ..Default::default()
@@ -902,7 +912,7 @@ mod tests {
         // Password auth; first use stores the host key.
         let o = open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.unwrap();
         assert_eq!(ping(&o).await, "PONG");
-        assert!(std::fs::read_to_string(&known).unwrap().contains("SHA256:"));
+        assert!(std::fs::read_to_string(&known).unwrap().contains(&format!("\"{}\": \"SHA256:", id)));
         // Bulk traffic through the forward (several sockets, large values).
         let big = "x".repeat(512 * 1024);
         o.connection.query::<()>(&redis::cmd("SET").arg("rm:it:ssh").arg(&big)).await.unwrap();
@@ -936,8 +946,7 @@ mod tests {
         let err = open_connection("127.0.0.1:1", Auth::default(), ssh_opts(None), secrets(&pw)).await.err().unwrap();
         assert!(err.contains("could not reach"), "{}", err);
         // Changed host key is refused.
-        let id = crate::ssh_tunnel::host_id(&host, port);
-        std::fs::write(&known, format!("{{\"{}\": \"SHA256:not-the-real-key\"}}", id)).unwrap();
+        crate::ssh_tunnel::pin_host_key_for_test(&known, &id, "SHA256:not-the-real-key");
         let err = open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.err().unwrap();
         assert!(err.contains("CHANGED"), "{}", err);
         assert!(crate::ssh_tunnel::forget_host_key(&known, &id).unwrap());
@@ -951,7 +960,7 @@ mod tests {
         assert_eq!(e.db, 2);
         assert_eq!(e.connection.query::<String>(&redis::cmd("PING")).await.unwrap(), "PONG");
         st.disconnect("s").await.unwrap();
-        std::fs::remove_file(&known).ok();
+        let _ = crate::ssh_tunnel::forget_host_key(&known, &id);
     }
 
     /// RM_IT_SENTINEL=comma list of sentinels, RM_IT_SENTINEL_MASTER=name, optional RM_IT_SENTINEL_PASSWORD
@@ -995,9 +1004,9 @@ mod tests {
         if let (Some(ssh), Some(via), Some(user), Some(pw)) =
             (it_env("RM_IT_SENTINEL_SSH"), it_env("RM_IT_SENTINEL_VIA_SSH"), it_env("RM_IT_SSH_USER"), it_env("RM_IT_SSH_PASSWORD"))
         {
-            let known = std::env::temp_dir().join(format!("rm-it-known-s-{}.json", std::process::id()));
-            crate::ssh_tunnel::set_known_hosts_path(known);
+            let known = it_known_hosts();
             let (host, port) = split_host_port(&ssh).unwrap();
+            let _ = crate::ssh_tunnel::forget_host_key(&known, &crate::ssh_tunnel::host_id(&host, port));
             let mut o = opts(&master);
             o.ssh = Some(SshOptions { host, port, username: user, private_key_path: None });
             let sec = ExtraSecrets { ssh: Some(pw), sentinel: it_env("RM_IT_SENTINEL_PASSWORD") };

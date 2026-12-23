@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { createKey } from '$lib/stores/redis';
+  import { createKey, activeReadOnly } from '$lib/stores/redis';
   import { errorText } from '$lib/stores/toast';
   import Modal from './Modal.svelte';
   import Icons from './Icons.svelte';
@@ -72,7 +72,11 @@
     }
   }
 
+  // Never offer key creation on a read-only (safe mode) connection.
+  $: if ($activeReadOnly) onClose();
+
   async function handleSubmit() {
+    if ($activeReadOnly) return;
     formError = '';
     const name = keyName.trim();
     if (!name) {
@@ -195,7 +199,7 @@
   <svelte:fragment slot="footer">
     <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
     <button class="btn" on:click={onClose}>Cancel</button>
-    <button class="btn btn-primary" on:click={handleSubmit} disabled={isSubmitting || !keyName.trim()}>
+    <button class="btn btn-primary" on:click={handleSubmit} disabled={isSubmitting || !keyName.trim() || $activeReadOnly}>
       {#if isSubmitting}<span class="animate-spin"><Icons name="refresh" size={13} /></span>{/if}
       Create
     </button>
