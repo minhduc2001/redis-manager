@@ -1,6 +1,6 @@
 {
   "name": "tauri-app",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Fast, lightweight Redis GUI for Windows, macOS and Linux. Built with Rust and Tauri.",
   "keywords": ["redis", "redis-gui", "redis-client", "redis-desktop-manager", "redis-cluster", "redis-sentinel", "valkey", "bullmq", "tauri", "rust"],
   "type": "module",
