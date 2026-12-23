@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import {
-    activeConnectionId,
+    activeScope,
     isTauriEnvironment,
     loadKeyDetail,
     searchKeys,
@@ -45,21 +45,23 @@
   let sortBy: 'bytes' | 'keys' = 'bytes';
   let showAllTop = false;
 
-  let unlisten: UnlistenFn | null = null;
-  onMount(async () => {
+  // Kept as a promise: the component can be destroyed before listen() resolves.
+  let listening: Promise<UnlistenFn> | null = null;
+  onMount(() => {
     if (!isTauriEnvironment()) return;
-    unlisten = await listen<MemoryAnalysisProgress>(EVENT, (e) => onProgress(e.payload));
+    listening = listen<MemoryAnalysisProgress>(EVENT, (e) => onProgress(e.payload));
   });
   onDestroy(() => {
-    unlisten?.();
+    listening?.then((un) => un()).catch(() => {});
     if (running && job !== null) tauriInvoke('cancel_memory_analysis', { job }).catch(() => {});
   });
 
   // Results belong to one connection: reset when it changes.
   let connId: string | null = null;
-  $: if ($activeConnectionId !== connId) {
+  // (connection id + DB + url: a DB switch invalidates the report too)
+  $: if ($activeScope !== connId) {
     if (connId !== null) resetForConnection();
-    connId = $activeConnectionId;
+    connId = $activeScope;
   }
   function resetForConnection() {
     if (running && job !== null) tauriInvoke('cancel_memory_analysis', { job }).catch(() => {});
@@ -108,7 +110,15 @@
         max_depth: Number(opts.max_depth),
         top_n: Number(opts.top_n),
       };
-      job = await tauriInvoke<number>('start_memory_analysis', { options });
+      // Never miss the events of a fast job; never adopt a job of another connection / DB.
+      await listening;
+      const scope = connId;
+      const started = await tauriInvoke<number>('start_memory_analysis', { options });
+      if (scope !== connId) {
+        tauriInvoke('cancel_memory_analysis', { job: started }).catch(() => {});
+        return;
+      }
+      job = started;
       running = true;
       const p = early.get(job);
       early.clear();
