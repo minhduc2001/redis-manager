@@ -115,9 +115,20 @@
     tick();
   }
   const sortBy = (k: SortKey) => (sortKey = sortKey === k ? 'name' : k);
+
+  // Responsive columns: the queue name always keeps room; less important
+  // counts collapse first (Done, Delayed), then Waiting/Active merge into one cell.
+  let pw = 0;
+  $: mode = pw === 0 || pw >= 560 ? 'wide' : pw >= 430 ? 'mid' : 'narrow';
+
+  function summary(q: QueueInfo, c?: QueueCounts): string {
+    const head = `${q.prefix}:${q.name}${q.version ? ` (${q.version})` : ''}`;
+    if (!c) return head;
+    return `${head}\nwaiting ${c.wait} · paused ${c.paused} · prioritized ${c.prioritized} · active ${c.active}\ndelayed ${c.delayed} · children ${c.waiting_children} · completed ${c.completed} · failed ${c.failed}`;
+  }
 </script>
 
-<div class="panel">
+<div class="panel" bind:clientWidth={pw}>
   {#if $selectedQueue}
     {#key qkey($selectedQueue)}
       <QueueDetail queue={$selectedQueue} counts={$counts[qkey($selectedQueue)]} onBack={back} />
@@ -128,67 +139,79 @@
         <Icons name="queue" size={14} />
         <span>Queues</span>
         {#if $queues.length}
-          <span class="sub">{$queues.length} found{#if failingQueues} · <span class="text-error">{failingQueues} with failures</span>{/if}</span>
+          <span class="sub truncate">{$queues.length} found{#if failingQueues}{' · '}<span class="text-error">{failingQueues} failing</span>{/if}</span>
         {/if}
       </div>
-      <div class="spacer"></div>
-      <input class="input input-sm filter" placeholder="Filter queues" bind:value={filter} spellcheck="false" />
-      {#if $discovery.running}
-        <button class="btn btn-sm" on:click={stopDiscovery} title="Stop scanning">Stop</button>
-      {:else}
-        <button class="icon-btn" on:click={() => discoverQueues(true)} title="Rescan the keyspace for queues" disabled={!$activeConnectionId}>
-          <Icons name="refresh" size={13} />
-        </button>
-      {/if}
+      <div class="controls">
+        <input class="input input-sm filter" placeholder="Filter queues" bind:value={filter} spellcheck="false" />
+        {#if $discovery.running}
+          <button class="btn btn-sm" on:click={stopDiscovery} title="Stop scanning">Stop</button>
+        {:else}
+          <button class="icon-btn" on:click={() => discoverQueues(true)} title="Rescan the keyspace for queues" disabled={!$activeConnectionId}>
+            <Icons name="refresh" size={13} />
+          </button>
+        {/if}
+      </div>
     </div>
 
     <div class="status">
       {#if $discovery.running}
         <span class="animate-spin"><Icons name="refresh" size={11} /></span>
-        Scanning for BullMQ queues… round {$discovery.rounds}, {$queues.length} found
+        <span class="truncate">Scanning for BullMQ queues… round {$discovery.rounds}, {$queues.length} found</span>
       {:else if $discovery.scannedAt && !$discovery.complete}
         <Icons name="alert" size={11} />
-        Scan stopped before covering the whole keyspace.
+        <span class="truncate">Scan stopped before covering the whole keyspace.</span>
         <button class="link" on:click={() => discoverQueues(false)}>Continue scan</button>
       {:else if $discovery.scannedAt}
-        Scanned {relTime($discovery.scannedAt, now)} · counts refresh every 5 s while this tab is open
+        <span class="truncate" title="Counts refresh every 5 s while this tab is open">Scanned {relTime($discovery.scannedAt, now)} · counts refresh every 5 s</span>
       {/if}
       {#if $countsError}
-        <span class="text-error" title={$countsError}> · counts failed: {$countsError}</span>
+        <span class="text-error truncate" title={$countsError}>· counts failed: {$countsError}</span>
       {/if}
     </div>
 
     <div class="table-wrap">
       {#if rows.length}
-        <table>
+        <table class={mode}>
           <thead>
             <tr>
               <th class="name"><button class="th" class:on={sortKey === 'name'} on:click={() => (sortKey = 'name')}>Queue</button></th>
-              <th><button class="th" class:on={sortKey === 'waiting'} on:click={() => sortBy('waiting')} title="wait + paused + prioritized">Waiting</button></th>
-              <th><button class="th" class:on={sortKey === 'active'} on:click={() => sortBy('active')}>Active</button></th>
-              <th><button class="th" class:on={sortKey === 'delayed'} on:click={() => sortBy('delayed')}>Delayed</button></th>
-              <th><button class="th" class:on={sortKey === 'completed'} on:click={() => sortBy('completed')}>Done</button></th>
+              {#if mode === 'narrow'}
+                <th class="compact" title="Waiting / Active / Delayed"><button class="th" class:on={sortKey === 'waiting'} on:click={() => sortBy('waiting')}>W / A / D</button></th>
+              {:else}
+                <th><button class="th" class:on={sortKey === 'waiting'} on:click={() => sortBy('waiting')} title="wait + paused + prioritized">Waiting</button></th>
+                <th><button class="th" class:on={sortKey === 'active'} on:click={() => sortBy('active')}>Active</button></th>
+              {/if}
+              {#if mode === 'wide'}
+                <th><button class="th" class:on={sortKey === 'delayed'} on:click={() => sortBy('delayed')}>Delayed</button></th>
+                <th><button class="th" class:on={sortKey === 'completed'} on:click={() => sortBy('completed')}>Done</button></th>
+              {/if}
               <th><button class="th" class:on={sortKey === 'failed'} on:click={() => sortBy('failed')}>Failed</button></th>
             </tr>
           </thead>
           <tbody>
             {#each rows as q (qkey(q))}
               {@const c = $counts[qkey(q)]}
-              <tr on:click={() => open(q)} tabindex="0" on:keydown={(e) => e.key === 'Enter' && open(q)}>
+              <tr on:click={() => open(q)} tabindex="0" on:keydown={(e) => e.key === 'Enter' && open(q)} title={summary(q, c)}>
                 <td class="name">
-                  <div class="qname">
-                    <span class="n truncate" title="{q.prefix}:{q.name}">{q.name}</span>
+                  <!-- The name gets the whole first line; badges sit with the prefix. -->
+                  <div class="n truncate">{q.name}</div>
+                  <div class="meta-line">
                     {#if c?.is_paused}<span class="badge badge-warn">paused</span>{/if}
-                    {#if q.kind === 'bull'}<span class="badge badge-neutral" title="Legacy Bull queue (read-only)">bull</span>{/if}
-                  </div>
-                  <div class="prefix truncate" title={q.version ?? 'unknown version'}>
-                    {q.prefix}{#if q.version} · {q.version.replace('bullmq:', 'v')}{/if}
+                    {#if q.kind === 'bull'}<span class="badge badge-neutral">bull</span>{/if}
+                    <span class="prefix truncate">{q.prefix}{#if q.version}{' · '}{q.version.replace('bullmq:', 'v')}{/if}</span>
                   </div>
                 </td>
-                <td class="num" title={c ? `wait ${c.wait} · paused ${c.paused} · prioritized ${c.prioritized}` : ''}>{fmtCount(waiting(c))}</td>
-                <td class="num" class:hot={(c?.active ?? 0) > 0}>{fmtCount(c?.active)}</td>
-                <td class="num">{fmtCount(c?.delayed)}</td>
-                <td class="num dim">{fmtCount(c?.completed)}</td>
+                {#if mode === 'narrow'}
+                  <td class="num compact">{fmtCount(waiting(c))}<span class="sep">/</span><span class:hot={(c?.active ?? 0) > 0}>{fmtCount(c?.active)}</span><span class="sep">/</span>{fmtCount(c?.delayed)}</td>
+                {:else}
+                  <td class="num">{fmtCount(waiting(c))}</td>
+                  <td class="num" class:hot={(c?.active ?? 0) > 0}>{fmtCount(c?.active)}</td>
+                {/if}
+                {#if mode === 'wide'}
+                  <td class="num">{fmtCount(c?.delayed)}</td>
+                  <td class="num dim">{fmtCount(c?.completed)}</td>
+                {/if}
                 <td class="num" class:failed={(c?.failed ?? 0) > 0}>{fmtCount(c?.failed)}</td>
               </tr>
             {/each}
@@ -223,10 +246,12 @@
     min-height: 0;
     background: var(--bg-app);
   }
+  /* Title and controls wrap onto two rows instead of overlapping. */
   .head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px 8px;
     padding: 10px 14px 6px;
     flex-shrink: 0;
   }
@@ -234,18 +259,26 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex: 1 1 210px;
+    min-width: 0;
     font-size: 13px;
     font-weight: 600;
-    min-width: 0;
   }
   .sub {
+    min-width: 0;
     font-size: 11.5px;
     font-weight: 400;
     color: var(--text-muted);
-    white-space: nowrap;
   }
-  .spacer { flex: 1; }
-  .filter { width: 180px; }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 200px;
+    min-width: 160px;
+    margin-left: auto;
+  }
+  .filter { flex: 1; min-width: 0; width: auto; }
   .status {
     display: flex;
     align-items: center;
@@ -258,7 +291,10 @@
     flex-shrink: 0;
     white-space: nowrap;
     overflow: hidden;
+    min-width: 0;
   }
+  .status > :global(svg), .status .link { flex-shrink: 0; }
+  .status > .truncate { min-width: 0; }
   .link {
     border: none;
     background: none;
@@ -287,10 +323,18 @@
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
     text-align: right;
-    width: 72px;
+    width: 68px;
     padding: 0;
   }
+  table.mid thead th:not(.name) { width: 62px; }
+  table.narrow thead th:not(.name) { width: 56px; }
+  table.narrow thead th.compact { width: 104px; }
+  /* With table-layout: fixed the name column gets what is left; the widths
+     above keep it at >= ~150px down to a 310px panel. */
   thead th.name { width: auto; text-align: left; }
+  .compact { white-space: nowrap; }
+  .sep { margin: 0 3px; color: var(--text-faint); }
+  .compact .hot { color: var(--accent-text); }
   .th {
     width: 100%;
     height: 28px;
@@ -314,7 +358,9 @@
   tbody tr:focus-visible { outline: 1px solid var(--border-focus); outline-offset: -1px; }
   td { padding: 6px 10px; vertical-align: middle; }
   td.name { padding-left: 14px; min-width: 0; }
-  .qname { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .meta-line { display: flex; align-items: center; gap: 5px; min-width: 0; margin-top: 1px; }
+  .meta-line .badge { height: 14px; font-size: 9px; }
+  .prefix { min-width: 0; }
   .n { font-weight: 500; color: var(--text-primary); }
   .prefix {
     font-family: var(--font-mono);
