@@ -1,8 +1,14 @@
+use crate::conn_options::{ConnectOptions, SentinelOptions, TlsMaterial, MAX_DB};
+use crate::ssh_tunnel::SshTunnel;
 use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
-use redis::{AsyncConnectionConfig, Client, Cmd, FromRedisValue, Pipeline, RedisResult, Script};
+use redis::{
+    AsyncConnectionConfig, Client, Cmd, ConnectionAddr, ConnectionInfo, FromRedisValue, Pipeline, RedisConnectionInfo,
+    RedisResult, Script, TlsMode,
+};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -12,6 +18,9 @@ use tokio::sync::Mutex;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Upper bound for a single command round-trip.
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+const CLUSTER_OVER_SSH: &str = "This server is a Redis Cluster node. Redis Cluster through an SSH tunnel is not supported \
+     (cluster nodes redirect clients to addresses the tunnel cannot follow). Connect without SSH or to a standalone / sentinel setup.";
 
 #[derive(Clone)]
 pub enum RedisConnection {
@@ -66,13 +75,20 @@ impl RedisConnection {
 pub struct ConnectionEntry {
     pub connection: RedisConnection,
     pub url: String,
+    /// "standalone", "cluster" or "sentinel".
     pub mode: String,
     pub name: String,
-    pub auth: Auth,
+    /// Standalone / sentinel: the node in use. Cluster: the masters.
     pub master_nodes: Vec<String>,
     pub seed_hosts: Vec<String>,
     /// Read-only (safe) mode: every write is refused in the backend, whatever the UI does.
     pub read_only: bool,
+    /// Selected logical database (always 0 for a cluster).
+    pub db: i64,
+    /// How nodes are reached (auth, TLS, SSH tunnel). Holding it keeps the tunnel alive.
+    pub link: Link,
+    /// Normalised options the connection was opened with (no secrets).
+    pub options: ConnectOptions,
 }
 
 #[derive(Clone, Default)]
@@ -88,6 +104,25 @@ impl Auth {
     }
 }
 
+/// Everything needed to open a connection to one node of a connection:
+/// credentials, TLS material, database and the optional SSH tunnel.
+#[derive(Clone, Default)]
+pub struct Link {
+    pub auth: Auth,
+    pub tls: Option<TlsMaterial>,
+    pub db: i64,
+    pub tunnel: Option<Arc<SshTunnel>>,
+}
+
+/// Secrets of the extra hops, read from the keychain (or the form) by the command layer.
+#[derive(Default)]
+pub struct ExtraSecrets {
+    /// SSH password, or private-key passphrase.
+    pub ssh: Option<String>,
+    /// Password of the sentinels.
+    pub sentinel: Option<String>,
+}
+
 pub struct RedisState {
     pub connections: Arc<Mutex<HashMap<String, ConnectionEntry>>>,
     pub active_id: Arc<Mutex<Option<String>>>,
@@ -99,31 +134,288 @@ fn conn_config() -> AsyncConnectionConfig {
         .set_response_timeout(RESPONSE_TIMEOUT)
 }
 
-async fn open_multiplexed(host: &str, auth: &Auth) -> Result<MultiplexedConnection, String> {
-    let url = build_redis_url(host, auth);
-    let client = Client::open(url.as_str()).map_err(|e| format!("Invalid address '{}': {}", host, e))?;
+/// rustls needs a process-wide crypto provider; only `ring` is compiled in, but
+/// install it explicitly so another dependency enabling a second provider can
+/// never turn TLS connects into a panic.
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// `host:port` (scheme, credentials and path stripped) → (host, port). Default port 6379.
+pub fn split_host_port(host_port: &str) -> Result<(String, u16), String> {
+    let clean = clean_host_port(host_port);
+    let clean = clean.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if clean.is_empty() {
+        return Err(format!("Invalid address '{}'", host_port.trim()));
+    }
+    // [v6]:port, [v6], host:port, host
+    let (host, port) = if let Some(rest) = clean.strip_prefix('[') {
+        let (h, after) = rest.split_once(']').ok_or_else(|| format!("Invalid address '{}'", clean))?;
+        (h.to_string(), after.strip_prefix(':'))
+    } else {
+        match clean.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h.to_string(), Some(p)),
+            Some(_) => (clean.to_string(), None), // bare IPv6
+            None => (clean.to_string(), None),
+        }
+    };
+    let port = match port {
+        Some(p) => p.parse::<u16>().map_err(|_| format!("Invalid port in '{}'", clean))?,
+        None => 6379,
+    };
+    if host.is_empty() {
+        return Err(format!("Invalid address '{}'", clean));
+    }
+    Ok((host, port))
+}
+
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
+/// redis-rs connection info for one node. `via` replaces the address (SSH local forward).
+fn node_info(host_port: &str, link: &Link, via: Option<SocketAddr>, db: i64) -> Result<ConnectionInfo, String> {
+    let (host, port) = match via {
+        Some(a) => (a.ip().to_string(), a.port()),
+        None => split_host_port(host_port)?,
+    };
+    let addr = match &link.tls {
+        Some(t) => ConnectionAddr::TcpTls { host, port, insecure: t.insecure, tls_params: None },
+        None => ConnectionAddr::Tcp(host, port),
+    };
+    Ok(ConnectionInfo {
+        addr,
+        redis: RedisConnectionInfo {
+            db,
+            username: link.auth.username.clone(),
+            password: link.auth.password.clone(),
+            ..Default::default()
+        },
+    })
+}
+
+fn make_client(info: ConnectionInfo, link: &Link) -> Result<Client, String> {
+    let res = match &link.tls {
+        Some(t) => {
+            ensure_crypto_provider();
+            match &t.certs {
+                Some(certs) => Client::build_with_tls(info, certs.clone()),
+                None => Client::open(info),
+            }
+        }
+        None => Client::open(info),
+    };
+    res.map_err(|e| format!("Invalid connection settings: {}", e))
+}
+
+async fn open_multiplexed(host: &str, link: &Link) -> Result<MultiplexedConnection, String> {
+    let via = match &link.tunnel {
+        Some(t) => {
+            let (h, p) = split_host_port(host)?;
+            Some(t.forward(&h, p).await?)
+        }
+        None => None,
+    };
+    let client = make_client(node_info(host, link, via, link.db)?, link)?;
+    let shown = match &link.tunnel {
+        Some(t) => format!("{} (via SSH {})", clean_host_port(host), t.label),
+        None => clean_host_port(host),
+    };
     client
         .get_multiplexed_async_connection_with_config(&conn_config())
         .await
-        .map_err(|e| format!("Failed to connect to {}: {}", clean_host_port(host), e))
+        .map_err(|e| format!("Failed to connect to {}: {}", shown, e))
 }
 
-async fn open_cluster(urls: &[&str], auth: &Auth, retries: u32) -> Result<ClusterConnection, String> {
-    let connection_urls: Vec<String> = urls.iter().map(|u| build_redis_url(u, auth)).collect();
-    let client = ClusterClient::builder(connection_urls)
+async fn open_cluster(urls: &[&str], link: &Link, retries: u32) -> Result<ClusterConnection, String> {
+    if link.tunnel.is_some() {
+        return Err(CLUSTER_OVER_SSH.to_string());
+    }
+    let nodes = urls.iter().map(|u| node_info(u, link, None, 0)).collect::<Result<Vec<_>, _>>()?;
+    let mut builder = ClusterClient::builder(nodes)
         .retries(retries)
         .connection_timeout(CONNECT_TIMEOUT)
-        .response_timeout(RESPONSE_TIMEOUT)
-        .build()
-        .map_err(|e| format!("Failed to build cluster client: {}", e))?;
+        .response_timeout(RESPONSE_TIMEOUT);
+    if let Some(t) = &link.tls {
+        ensure_crypto_provider();
+        // Set the mode first: `certs()` alone would force verification on.
+        builder = builder.tls(if t.insecure { TlsMode::Insecure } else { TlsMode::Secure });
+        if let Some(certs) = &t.certs {
+            builder = builder.certs(certs.clone());
+        }
+    }
+    let client = builder.build().map_err(|e| format!("Failed to build cluster client: {}", e))?;
     client
         .get_async_connection()
         .await
         .map_err(|e| format!("Failed to connect to cluster: {}", e))
 }
 
+async fn is_cluster_node(con: &MultiplexedConnection) -> bool {
+    redis::cmd("INFO")
+        .arg("cluster")
+        .query_async::<String>(&mut con.clone())
+        .await
+        .map(|s| s.contains("cluster_enabled:1"))
+        .unwrap_or(false)
+}
+
 fn split_urls(url: &str) -> Vec<&str> {
     url.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Ask the sentinels, in order, for the current master address of `opts.master_name`.
+async fn resolve_sentinel_master(
+    sentinels: &[&str],
+    opts: &SentinelOptions,
+    password: Option<String>,
+    link: &Link,
+) -> Result<String, String> {
+    // Sentinels have no databases; they share the TLS settings and tunnel of the data nodes.
+    let slink = Link {
+        auth: Auth::new(opts.username.clone(), password),
+        tls: link.tls.clone(),
+        db: 0,
+        tunnel: link.tunnel.clone(),
+    };
+    let mut errors = Vec::new();
+    for s in sentinels {
+        let mut con = match open_multiplexed(s, &slink).await {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let reply = redis::cmd("SENTINEL")
+            .arg("GET-MASTER-ADDR-BY-NAME")
+            .arg(&opts.master_name)
+            .query_async::<Option<(String, u16)>>(&mut con)
+            .await;
+        match reply {
+            Ok(Some((host, port))) => return Ok(join_host_port(&host, port)),
+            Ok(None) => errors.push(format!("{} does not monitor a master named '{}'", clean_host_port(s), opts.master_name)),
+            Err(e) => errors.push(format!("{}: {}", clean_host_port(s), e)),
+        }
+    }
+    Err(format!("Sentinel could not resolve master '{}': {}", opts.master_name, errors.join("; ")))
+}
+
+/// A freshly opened connection, before it is registered.
+pub struct Opened {
+    pub connection: RedisConnection,
+    pub mode: String,
+    pub master_nodes: Vec<String>,
+    pub seed_hosts: Vec<String>,
+    pub link: Link,
+    pub db: i64,
+    pub options: ConnectOptions,
+}
+
+/// Open a connection with every option applied (TLS, SSH, Sentinel, DB):
+/// shared by connect and test-connection.
+pub async fn open_connection(url: &str, auth: Auth, opts: ConnectOptions, secrets: ExtraSecrets) -> Result<Opened, String> {
+    let urls = split_urls(url);
+    if urls.is_empty() {
+        return Err("No host provided".to_string());
+    }
+    let opts = opts.normalized(&urls)?;
+    let tls = opts.tls.as_ref().map(TlsMaterial::load).transpose()?;
+    let tunnel = match &opts.ssh {
+        Some(ssh) => Some(SshTunnel::open(ssh, secrets.ssh).await?),
+        None => None,
+    };
+    let link = Link { auth, tls, db: opts.db, tunnel };
+    let seed_hosts: Vec<String> = urls.iter().map(|u| extract_host(u)).collect();
+    let standalone = |con, node: String, mode: &str, link: Link, opts: ConnectOptions| Opened {
+        connection: RedisConnection::Standalone(con),
+        mode: mode.to_string(),
+        master_nodes: vec![node],
+        seed_hosts: seed_hosts.clone(),
+        db: link.db,
+        link,
+        options: opts,
+    };
+
+    if let Some(sentinel) = &opts.sentinel {
+        let master = resolve_sentinel_master(&urls, sentinel, secrets.sentinel, &link).await?;
+        let mut con = open_multiplexed(&master, &link).await?;
+        let role = redis::cmd("INFO").arg("replication").query_async::<String>(&mut con).await.unwrap_or_default();
+        if role.lines().any(|l| l.trim() == "role:slave") {
+            return Err(format!(
+                "Sentinel reported {} as master of '{}' but it is a replica (failover in progress?). Try again.",
+                master, sentinel.master_name
+            ));
+        }
+        let opts = opts.clone();
+        return Ok(standalone(con, master, "sentinel", link, opts));
+    }
+
+    if link.tunnel.is_some() {
+        let con = open_multiplexed(urls[0], &link).await.map_err(|e| {
+            if e.contains("SELECT is not allowed in cluster mode") { CLUSTER_OVER_SSH.to_string() } else { e }
+        })?;
+        if is_cluster_node(&con).await {
+            return Err(CLUSTER_OVER_SSH.to_string());
+        }
+        return Ok(standalone(con, urls[0].to_string(), "standalone", link, opts));
+    }
+
+    let cluster = |con: ClusterConnection, masters: Vec<String>, link: Link, opts: ConnectOptions| Opened {
+        connection: cluster_conn(con),
+        mode: "cluster".to_string(),
+        master_nodes: masters,
+        seed_hosts: seed_hosts.clone(),
+        db: 0,
+        link: Link { db: 0, ..link },
+        options: opts,
+    };
+
+    if urls.len() > 1 {
+        match open_cluster(&urls, &link, 3).await {
+            Ok(mut con) => {
+                let masters = discover_cluster_masters(&mut con, &urls).await;
+                Ok(cluster(con, masters, link, opts))
+            }
+            Err(cluster_err) => match open_multiplexed(urls[0], &link).await {
+                Ok(con) => Ok(standalone(con, urls[0].to_string(), "standalone", link, opts)),
+                Err(_) => Err(format!("{} (standalone fallback also failed)", cluster_err)),
+            },
+        }
+    } else {
+        match open_multiplexed(urls[0], &link).await {
+            Ok(con) => {
+                // A single seed may still point at a cluster node: detect it so
+                // that MOVED redirections are handled transparently.
+                if is_cluster_node(&con).await {
+                    match open_cluster(&urls, &link, 3).await {
+                        Ok(mut cl) => {
+                            let masters = discover_cluster_masters(&mut cl, &urls).await;
+                            Ok(cluster(cl, masters, link, opts))
+                        }
+                        Err(_) => Ok(standalone(con, urls[0].to_string(), "standalone", link, opts)),
+                    }
+                } else {
+                    Ok(standalone(con, urls[0].to_string(), "standalone", link, opts))
+                }
+            }
+            // A cluster node refuses SELECT n (n > 0); cluster mode then uses DB 0.
+            Err(standalone_err) => match open_cluster(&urls, &link, 1).await {
+                Ok(mut con) => {
+                    let masters = discover_cluster_masters(&mut con, &urls).await;
+                    Ok(cluster(con, masters, link, opts))
+                }
+                Err(_) => Err(standalone_err),
+            },
+        }
+    }
 }
 
 impl RedisState {
@@ -134,68 +426,39 @@ impl RedisState {
         }
     }
 
-    /// Opens (or re-opens, if `id` already exists) a connection and makes it active.
+    /// Opens (or re-opens, if `id` already exists) a plain connection and makes it active.
+    /// Kept for callers without options (tests).
+    #[allow(dead_code)]
     pub async fn connect(&self, id: &str, name: &str, url: &str, auth: Auth) -> Result<String, String> {
-        let urls = split_urls(url);
-        if urls.is_empty() {
-            return Err("No host provided".to_string());
-        }
-        let seed_hosts: Vec<String> = urls.iter().map(|u| extract_host(u)).collect();
+        self.connect_with_options(id, name, url, auth, ConnectOptions::default(), ExtraSecrets::default())
+            .await
+    }
 
-        let (conn, mode, master_nodes) = if urls.len() > 1 {
-            match open_cluster(&urls, &auth, 3).await {
-                Ok(mut con) => {
-                    let masters = discover_cluster_masters(&mut con, &urls).await;
-                    (cluster_conn(con), "cluster".to_string(), masters)
-                }
-                Err(cluster_err) => match open_multiplexed(urls[0], &auth).await {
-                    Ok(con) => (RedisConnection::Standalone(con), "standalone".to_string(), vec![urls[0].to_string()]),
-                    Err(_) => return Err(format!("{} (standalone fallback also failed)", cluster_err)),
-                },
-            }
-        } else {
-            match open_multiplexed(urls[0], &auth).await {
-                Ok(con) => {
-                    // A single seed may still point at a cluster node: detect it so
-                    // that MOVED redirections are handled transparently.
-                    let mut probe = con.clone();
-                    let cluster_enabled = redis::cmd("INFO")
-                        .arg("cluster")
-                        .query_async::<String>(&mut probe)
-                        .await
-                        .map(|s| s.contains("cluster_enabled:1"))
-                        .unwrap_or(false);
-                    if cluster_enabled {
-                        match open_cluster(&urls, &auth, 3).await {
-                            Ok(mut cl) => {
-                                let masters = discover_cluster_masters(&mut cl, &urls).await;
-                                (cluster_conn(cl), "cluster".to_string(), masters)
-                            }
-                            Err(_) => (RedisConnection::Standalone(con), "standalone".to_string(), vec![urls[0].to_string()]),
-                        }
-                    } else {
-                        (RedisConnection::Standalone(con), "standalone".to_string(), vec![urls[0].to_string()])
-                    }
-                }
-                Err(standalone_err) => match open_cluster(&urls, &auth, 1).await {
-                    Ok(mut con) => {
-                        let masters = discover_cluster_masters(&mut con, &urls).await;
-                        (cluster_conn(con), "cluster".to_string(), masters)
-                    }
-                    Err(_) => return Err(standalone_err),
-                },
-            }
-        };
-
+    /// Opens (or re-opens, if `id` already exists) a connection with TLS / SSH /
+    /// Sentinel / DB / read-only options. Re-opening drops the previous entry,
+    /// which tears down its SSH tunnel.
+    pub async fn connect_with_options(
+        &self,
+        id: &str,
+        name: &str,
+        url: &str,
+        auth: Auth,
+        opts: ConnectOptions,
+        secrets: ExtraSecrets,
+    ) -> Result<String, String> {
+        let opened = open_connection(url, auth, opts, secrets).await?;
+        let mode = opened.mode.clone();
         let entry = ConnectionEntry {
-            connection: conn,
+            connection: opened.connection,
             url: url.to_string(),
-            mode: mode.clone(),
+            mode: opened.mode,
             name: name.to_string(),
-            auth,
-            master_nodes,
-            seed_hosts,
-            read_only: false,
+            master_nodes: opened.master_nodes,
+            seed_hosts: opened.seed_hosts,
+            read_only: opened.options.read_only,
+            db: opened.db,
+            link: opened.link,
+            options: opened.options,
         };
 
         self.connections.lock().await.insert(id.to_string(), entry);
@@ -207,6 +470,34 @@ impl RedisState {
             *active = Some(id.to_string());
         }
         Ok(mode)
+    }
+
+    /// Switch an open standalone / sentinel connection to another database
+    /// (re-opens the node connection through the same TLS / SSH link).
+    pub async fn select_db(&self, id: &str, db: i64) -> Result<(), String> {
+        if !(0..=MAX_DB).contains(&db) {
+            return Err(format!("Database index must be between 0 and {}", MAX_DB));
+        }
+        let entry = self
+            .connections
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "Connection not found".to_string())?;
+        if matches!(entry.connection, RedisConnection::Cluster { .. }) {
+            return Err("Redis Cluster only has database 0".to_string());
+        }
+        let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+        let link = Link { db, ..entry.link.clone() };
+        let con = open_multiplexed(&node, &link).await?;
+        let mut conns = self.connections.lock().await;
+        let e = conns.get_mut(id).ok_or_else(|| "Connection was closed".to_string())?;
+        e.connection = RedisConnection::Standalone(con);
+        e.db = db;
+        e.link = link;
+        e.options.db = db;
+        Ok(())
     }
 
     pub async fn disconnect(&self, id: &str) -> Result<(), String> {
@@ -272,6 +563,7 @@ impl RedisState {
         let mut conns = self.connections.lock().await;
         let entry = conns.get_mut(id).ok_or_else(|| "Connection not found".to_string())?;
         entry.read_only = read_only;
+        entry.options.read_only = read_only;
         Ok(())
     }
 
@@ -280,7 +572,11 @@ impl RedisState {
     pub async fn get_master_connections(&self) -> Result<Vec<(String, MultiplexedConnection)>, String> {
         let entry = self.get_active_entry().await?;
         match &entry.connection {
-            RedisConnection::Standalone(con) => Ok(vec![(entry.url.clone(), con.clone())]),
+            // The node actually in use (the resolved master for a sentinel connection).
+            RedisConnection::Standalone(con) => {
+                let node = entry.master_nodes.first().cloned().unwrap_or_else(|| entry.url.clone());
+                Ok(vec![(node, con.clone())])
+            }
             RedisConnection::Cluster { masters, .. } => {
                 let mut guard = masters.lock().await;
                 if !guard.is_empty() {
@@ -289,11 +585,11 @@ impl RedisState {
 
                 let connect_all = |nodes: Vec<String>| {
                     let seeds = entry.seed_hosts.clone();
-                    let auth = entry.auth.clone();
+                    let link = entry.link.clone();
                     futures::future::join_all(nodes.into_iter().map(move |n| {
                         let seeds = seeds.clone();
-                        let auth = auth.clone();
-                        async move { connect_master_node(&n, &seeds, &auth).await.ok().map(|c| (n, c)) }
+                        let link = link.clone();
+                        async move { connect_master_node(&n, &seeds, &link).await.ok().map(|c| (n, c)) }
                     }))
                 };
 
@@ -319,13 +615,11 @@ impl RedisState {
         }
     }
 
-    pub async fn get_connection_list(&self) -> Vec<(String, String, String, bool, String)> {
+    /// Every open connection with whether it is the active one.
+    pub async fn list_entries(&self) -> Vec<(String, ConnectionEntry, bool)> {
         let conns = self.connections.lock().await;
         let active = self.active_id.lock().await.clone().unwrap_or_default();
-        conns
-            .iter()
-            .map(|(id, e)| (id.clone(), e.name.clone(), e.mode.clone(), *id == active, e.url.clone()))
-            .collect()
+        conns.iter().map(|(id, e)| (id.clone(), e.clone(), *id == active)).collect()
     }
 }
 
@@ -337,8 +631,10 @@ fn cluster_conn(cluster: ClusterConnection) -> RedisConnection {
 }
 
 pub fn extract_host(host_port: &str) -> String {
-    let clean = clean_host_port(host_port);
-    clean.split(':').next().unwrap_or(&clean).to_string()
+    match split_host_port(host_port) {
+        Ok((host, _)) => host,
+        Err(_) => clean_host_port(host_port),
+    }
 }
 
 pub fn clean_host_port(host_port: &str) -> String {
@@ -349,29 +645,6 @@ pub fn clean_host_port(host_port: &str) -> String {
     match clean.rsplit_once('@') {
         Some((_, host)) => host.to_string(),
         None => clean.to_string(),
-    }
-}
-
-/// Percent-encode characters that would break the `redis://:pwd@host` URL.
-fn encode_password(pwd: &str) -> String {
-    let mut out = String::with_capacity(pwd.len());
-    for b in pwd.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-pub fn build_redis_url(host_port: &str, auth: &Auth) -> String {
-    let clean = clean_host_port(host_port);
-    let scheme = if host_port.trim().starts_with("rediss://") { "rediss" } else { "redis" };
-    let user = auth.username.as_deref().map(encode_password).unwrap_or_default();
-    match auth.password.as_deref() {
-        Some(pwd) => format!("{}://{}:{}@{}", scheme, user, encode_password(pwd), clean),
-        None if !user.is_empty() => format!("{}://{}@{}", scheme, user, clean),
-        None => format!("{}://{}", scheme, clean),
     }
 }
 
@@ -409,17 +682,18 @@ async fn discover_cluster_masters(con: &mut ClusterConnection, seed_urls: &[&str
 pub async fn connect_master_node(
     node_addr: &str,
     seed_hosts: &[String],
-    auth: &Auth,
+    link: &Link,
 ) -> Result<MultiplexedConnection, String> {
-    if let Ok(con) = open_multiplexed(node_addr, auth).await {
+    let link = Link { db: 0, ..link.clone() };
+    if let Ok(con) = open_multiplexed(node_addr, &link).await {
         return Ok(con);
     }
     // Announced address unreachable (Docker / NAT): try the announced port on the seed hosts.
     if let Some((_, port)) = node_addr.rsplit_once(':') {
         for host in seed_hosts {
-            let alt = format!("{}:{}", host, port);
+            let alt = join_host_port(host, port.parse().unwrap_or(6379));
             if alt != node_addr {
-                if let Ok(con) = open_multiplexed(&alt, auth).await {
+                if let Ok(con) = open_multiplexed(&alt, &link).await {
                     return Ok(con);
                 }
             }
@@ -428,29 +702,29 @@ pub async fn connect_master_node(
     Err(format!("Failed to connect to cluster master node: {}", node_addr))
 }
 
-/// Returns round-trip latency of PING in milliseconds.
-pub async fn test_redis_connection(url: &str, auth: &Auth) -> Result<u64, String> {
-    let urls = split_urls(url);
-    if urls.is_empty() {
-        return Err("No host provided".to_string());
-    }
-    if urls.len() > 1 {
-        let mut con = open_cluster(&urls, auth, 1).await?;
-        let start = std::time::Instant::now();
-        redis::cmd("PING")
-            .query_async::<String>(&mut con)
-            .await
-            .map_err(|e| format!("PING failed: {}", e))?;
-        Ok(start.elapsed().as_millis() as u64)
-    } else {
-        let mut con = open_multiplexed(urls[0], auth).await?;
-        let start = std::time::Instant::now();
-        redis::cmd("PING")
-            .query_async::<String>(&mut con)
-            .await
-            .map_err(|e| format!("PING failed: {}", e))?;
-        Ok(start.elapsed().as_millis() as u64)
-    }
+/// Opens the connection exactly as `connect` would (all options), then
+/// returns the round-trip latency of PING in milliseconds.
+pub async fn test_redis_connection(url: &str, auth: Auth, opts: ConnectOptions, secrets: ExtraSecrets) -> Result<u64, String> {
+    let opened = open_connection(url, auth, opts, secrets).await?;
+    let start = std::time::Instant::now();
+    opened
+        .connection
+        .query::<String>(&redis::cmd("PING"))
+        .await
+        .map_err(|e| format!("PING failed: {}", e))?;
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+/// Parse `INFO keyspace` → (db, keys) pairs.
+pub fn parse_keyspace(info: &str) -> Vec<(i64, u64)> {
+    info.lines()
+        .filter_map(|line| {
+            let (db, rest) = line.trim().strip_prefix("db")?.split_once(':')?;
+            let db = db.parse::<i64>().ok()?;
+            let keys = rest.split(',').find_map(|kv| kv.strip_prefix("keys="))?.parse::<u64>().ok()?;
+            Some((db, keys))
+        })
+        .collect()
 }
 
 pub const READ_ONLY_ERROR: &str = "Connection is in read-only mode";
@@ -525,14 +799,264 @@ mod tests {
     }
 
     #[test]
-    fn builds_urls() {
-        let none = Auth::default();
-        assert_eq!(build_redis_url("127.0.0.1:6379", &none), "redis://127.0.0.1:6379");
-        let pw = Auth::new(None, Some("p@ss:w/rd".into()));
-        assert_eq!(build_redis_url("h:1", &pw), "redis://:p%40ss%3Aw%2Frd@h:1");
-        let acl = Auth::new(Some("app".into()), Some("x".into()));
-        assert_eq!(build_redis_url("redis://old:creds@h:1", &acl), "redis://app:x@h:1");
-        assert_eq!(build_redis_url("h:1", &Auth::new(Some("u".into()), None)), "redis://u@h:1");
+    fn parses_addresses() {
+        let p = |s: &str| split_host_port(s).unwrap();
+        assert_eq!(p("127.0.0.1:6379"), ("127.0.0.1".into(), 6379));
+        assert_eq!(p("redis://old:creds@h.example:7000"), ("h.example".into(), 7000));
+        assert_eq!(p("rediss://h:6380/2"), ("h".into(), 6380));
+        assert_eq!(p("cache.local"), ("cache.local".into(), 6379));
+        assert_eq!(p("[::1]:6390"), ("::1".into(), 6390));
+        assert_eq!(p("::1"), ("::1".into(), 6379));
+        assert!(split_host_port("h:notaport").is_err());
+        assert!(split_host_port("").is_err());
         assert_eq!(extract_host("redis://h.example:7000"), "h.example");
+        assert_eq!(join_host_port("::1", 6379), "[::1]:6379");
+        assert_eq!(join_host_port("10.0.0.5", 6379), "10.0.0.5:6379");
+    }
+
+    #[test]
+    fn builds_node_info() {
+        let link = Link { auth: Auth::new(Some("app".into()), Some("p@ss:w/rd".into())), db: 3, ..Default::default() };
+        let info = node_info("redis://old:creds@h:1", &link, None, link.db).unwrap();
+        assert!(matches!(&info.addr, ConnectionAddr::Tcp(h, 1) if h == "h"));
+        assert_eq!(info.redis.db, 3);
+        assert_eq!(info.redis.username.as_deref(), Some("app"));
+        assert_eq!(info.redis.password.as_deref(), Some("p@ss:w/rd"));
+
+        let tls = Link { tls: Some(TlsMaterial { insecure: true, certs: None }), ..Default::default() };
+        let via: SocketAddr = "127.0.0.1:55001".parse().unwrap();
+        let info = node_info("10.1.2.3:6379", &tls, Some(via), 0).unwrap();
+        assert!(matches!(&info.addr, ConnectionAddr::TcpTls { host, port: 55001, insecure: true, .. } if host == "127.0.0.1"));
+        assert!(Auth::new(Some(String::new()), Some(String::new())).password.is_none());
+    }
+
+    #[test]
+    fn parses_keyspace() {
+        let info = "# Keyspace\r\ndb0:keys=12,expires=1,avg_ttl=0\r\ndb3:keys=4,expires=0,avg_ttl=0,subexpiry=0\r\n";
+        assert_eq!(parse_keyspace(info), vec![(0, 12), (3, 4)]);
+        assert!(parse_keyspace("# Keyspace\r\n").is_empty());
+    }
+
+    // ─── Integration tests (skipped unless the env var points at a disposable server) ───
+
+    fn it_env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    /// One known-hosts file for every test of this process (the path is set once).
+    fn it_known_hosts() -> std::path::PathBuf {
+        crate::ssh_tunnel::set_known_hosts_path(std::env::temp_dir().join(format!("rm-it-known-{}.json", std::process::id())));
+        crate::ssh_tunnel::known_hosts_file()
+    }
+
+    async fn ping(opened: &Opened) -> String {
+        opened.connection.query::<String>(&redis::cmd("PING")).await.unwrap()
+    }
+
+    /// RM_IT_TLS=127.0.0.1:port (redis --tls-port, cert for 127.0.0.1), RM_IT_TLS_DIR=dir with ca.crt, client.crt, client.key.
+    /// Optional RM_IT_TLS_MTLS=127.0.0.1:port of a server with tls-auth-clients yes.
+    #[tokio::test]
+    async fn integration_tls() {
+        use crate::conn_options::TlsOptions;
+        let (Some(addr), Some(dir)) = (it_env("RM_IT_TLS"), it_env("RM_IT_TLS_DIR")) else { return };
+        let f = |n: &str| Some(format!("{}/{}", dir, n));
+        let opts = |tls: TlsOptions| ConnectOptions { tls: Some(tls), ..Default::default() };
+
+        // Trusted via our CA file.
+        let o = open_connection(&addr, Auth::default(), opts(TlsOptions { ca_file: f("ca.crt"), ..Default::default() }), ExtraSecrets::default()).await.unwrap();
+        assert_eq!(ping(&o).await, "PONG");
+        assert_eq!(o.mode, "standalone");
+        // rediss:// alone uses the system store: self-signed CA must be rejected.
+        let err = open_connection(&format!("rediss://{}", addr), Auth::default(), ConnectOptions::default(), ExtraSecrets::default()).await.err().unwrap();
+        assert!(err.to_lowercase().contains("certificate") || err.to_lowercase().contains("unknownissuer"), "{}", err);
+        // ...unless verification is skipped.
+        let o = open_connection(&format!("rediss://{}", addr), Auth::default(), opts(TlsOptions { skip_verify: true, ..Default::default() }), ExtraSecrets::default()).await.unwrap();
+        assert_eq!(ping(&o).await, "PONG");
+        // Plain TCP against a TLS port fails.
+        assert!(open_connection(&addr, Auth::default(), ConnectOptions::default(), ExtraSecrets::default()).await.is_err());
+        // DB selection over TLS.
+        let o = open_connection(&addr, Auth::default(), ConnectOptions { db: 5, ..opts(TlsOptions { ca_file: f("ca.crt"), ..Default::default() }) }, ExtraSecrets::default()).await.unwrap();
+        o.connection.query::<()>(&redis::cmd("SET").arg("rm:it:db").arg("5")).await.unwrap();
+        let ks: String = o.connection.query(&redis::cmd("INFO").arg("keyspace")).await.unwrap();
+        assert!(parse_keyspace(&ks).iter().any(|(db, _)| *db == 5), "{}", ks);
+
+        if let Some(mtls) = it_env("RM_IT_TLS_MTLS") {
+            let no_cert = open_connection(&mtls, Auth::default(), opts(TlsOptions { ca_file: f("ca.crt"), ..Default::default() }), ExtraSecrets::default()).await;
+            assert!(no_cert.is_err(), "server requires a client cert");
+            let with_cert = TlsOptions { ca_file: f("ca.crt"), cert_file: f("client.crt"), key_file: f("client.key"), ..Default::default() };
+            let o = open_connection(&mtls, Auth::default(), opts(with_cert), ExtraSecrets::default()).await.unwrap();
+            assert_eq!(ping(&o).await, "PONG");
+        }
+    }
+
+    /// RM_IT_SSH=127.0.0.1:port of an sshd; RM_IT_SSH_TARGET=redis host:port as seen from the sshd;
+    /// RM_IT_SSH_USER / RM_IT_SSH_PASSWORD; optional RM_IT_SSH_KEY=private key file for the same user.
+    #[tokio::test]
+    async fn integration_ssh() {
+        use crate::conn_options::SshOptions;
+        let (Some(ssh), Some(target), Some(user), Some(pw)) =
+            (it_env("RM_IT_SSH"), it_env("RM_IT_SSH_TARGET"), it_env("RM_IT_SSH_USER"), it_env("RM_IT_SSH_PASSWORD"))
+        else {
+            return;
+        };
+        let known = it_known_hosts();
+        let (host, port) = split_host_port(&ssh).unwrap();
+        let id = crate::ssh_tunnel::host_id(&host, port);
+        let _ = crate::ssh_tunnel::forget_host_key(&known, &id);
+        let ssh_opts = |key: Option<String>| ConnectOptions {
+            ssh: Some(SshOptions { host: host.clone(), port, username: user.clone(), private_key_path: key }),
+            ..Default::default()
+        };
+        let secrets = |s: &str| ExtraSecrets { ssh: Some(s.to_string()), sentinel: None };
+
+        // Password auth; first use stores the host key.
+        let o = open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.unwrap();
+        assert_eq!(ping(&o).await, "PONG");
+        assert!(std::fs::read_to_string(&known).unwrap().contains(&format!("\"{}\": \"SHA256:", id)));
+        // Bulk traffic through the forward (several sockets, large values).
+        let big = "x".repeat(512 * 1024);
+        o.connection.query::<()>(&redis::cmd("SET").arg("rm:it:ssh").arg(&big)).await.unwrap();
+        let back: String = o.connection.query(&redis::cmd("GET").arg("rm:it:ssh")).await.unwrap();
+        assert_eq!(back.len(), big.len());
+        let tunnel = o.link.tunnel.clone().unwrap();
+        let local = tunnel.forward(&split_host_port(&target).unwrap().0, split_host_port(&target).unwrap().1).await.unwrap();
+        drop(o);
+        drop(tunnel);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The tunnel is gone with the connection.
+        let after = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(local)).await;
+        assert!(!matches!(after, Ok(Ok(_))), "local forward should be closed after drop");
+
+        // Wrong password.
+        let err = open_connection(&target, Auth::default(), ssh_opts(None), secrets("wrong")).await.err().unwrap();
+        assert!(err.contains("authentication failed"), "{}", err);
+        // Key auth.
+        if let Some(key) = it_env("RM_IT_SSH_KEY") {
+            let o = open_connection(&target, Auth::default(), ssh_opts(Some(key)), ExtraSecrets::default()).await.unwrap();
+            assert_eq!(ping(&o).await, "PONG");
+        }
+        // Encrypted RSA key (rsa-sha2 negotiation + passphrase).
+        if let (Some(key), Some(pass)) = (it_env("RM_IT_SSH_RSA_KEY"), it_env("RM_IT_SSH_RSA_PASS")) {
+            let err = open_connection(&target, Auth::default(), ssh_opts(Some(key.clone())), ExtraSecrets::default()).await.err().unwrap();
+            assert!(err.contains("passphrase"), "{}", err);
+            let o = open_connection(&target, Auth::default(), ssh_opts(Some(key)), secrets(&pass)).await.unwrap();
+            assert_eq!(ping(&o).await, "PONG");
+        }
+        // Unreachable target behind the tunnel → clear error.
+        let err = open_connection("127.0.0.1:1", Auth::default(), ssh_opts(None), secrets(&pw)).await.err().unwrap();
+        assert!(err.contains("could not reach"), "{}", err);
+        // Changed host key is refused.
+        crate::ssh_tunnel::pin_host_key_for_test(&known, &id, "SHA256:not-the-real-key");
+        let err = open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.err().unwrap();
+        assert!(err.contains("CHANGED"), "{}", err);
+        assert!(crate::ssh_tunnel::forget_host_key(&known, &id).unwrap());
+        assert!(open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.is_ok());
+
+        // Through the state: the entry keeps the tunnel; select_db reuses it.
+        let st = RedisState::new();
+        st.connect_with_options("s", "s", &target, Auth::default(), ssh_opts(None), secrets(&pw)).await.unwrap();
+        st.select_db("s", 2).await.unwrap();
+        let e = st.get_active_entry().await.unwrap();
+        assert_eq!(e.db, 2);
+        assert_eq!(e.connection.query::<String>(&redis::cmd("PING")).await.unwrap(), "PONG");
+        st.disconnect("s").await.unwrap();
+        let _ = crate::ssh_tunnel::forget_host_key(&known, &id);
+    }
+
+    /// RM_IT_SENTINEL=comma list of sentinels, RM_IT_SENTINEL_MASTER=name, optional RM_IT_SENTINEL_PASSWORD
+    /// and RM_IT_SENTINEL_MASTER_PASSWORD. SSH + Sentinel: RM_IT_SENTINEL_SSH=sshd host:port whose
+    /// network sees RM_IT_SENTINEL_VIA_SSH (sentinel address), with RM_IT_SSH_USER / RM_IT_SSH_PASSWORD.
+    #[tokio::test]
+    async fn integration_sentinel() {
+        use crate::conn_options::{SentinelOptions, SshOptions};
+        let (Some(sentinels), Some(master)) = (it_env("RM_IT_SENTINEL"), it_env("RM_IT_SENTINEL_MASTER")) else { return };
+        let auth = || Auth::new(None, it_env("RM_IT_SENTINEL_MASTER_PASSWORD"));
+        let opts = |name: &str| ConnectOptions {
+            db: 1,
+            sentinel: Some(SentinelOptions { master_name: name.into(), username: None }),
+            ..Default::default()
+        };
+        let secrets = || ExtraSecrets { ssh: None, sentinel: it_env("RM_IT_SENTINEL_PASSWORD") };
+        let o = open_connection(&sentinels, auth(), opts(&master), secrets()).await.unwrap();
+        assert_eq!(o.mode, "sentinel");
+        assert_eq!(o.db, 1);
+        o.connection.query::<()>(&redis::cmd("SET").arg("rm:it:sentinel").arg("1")).await.unwrap();
+        let err = open_connection(&sentinels, auth(), opts("no-such-master"), secrets()).await.err().unwrap();
+        assert!(err.contains("no-such-master"), "{}", err);
+        if it_env("RM_IT_SENTINEL_PASSWORD").is_some() {
+            let err = open_connection(&sentinels, auth(), opts(&master), ExtraSecrets::default()).await.err().unwrap();
+            assert!(err.to_uppercase().contains("AUTH"), "{}", err);
+        }
+        // A first sentinel that is down is skipped.
+        let with_dead = format!("127.0.0.1:1,{}", sentinels);
+        assert!(open_connection(&with_dead, auth(), opts(&master), secrets()).await.is_ok());
+
+        // Through the state: select_db stays on the resolved master.
+        let st = RedisState::new();
+        st.connect_with_options("s", "s", &sentinels, auth(), opts(&master), secrets()).await.unwrap();
+        st.select_db("s", 4).await.unwrap();
+        let e = st.get_active_entry().await.unwrap();
+        assert_eq!((e.db, e.mode.as_str()), (4, "sentinel"));
+        e.connection.query::<()>(&redis::cmd("SET").arg("rm:it:db4").arg("1")).await.unwrap();
+        let ks: String = e.connection.query(&redis::cmd("INFO").arg("keyspace")).await.unwrap();
+        assert!(parse_keyspace(&ks).iter().any(|(db, _)| *db == 4), "{}", ks);
+
+        if let (Some(ssh), Some(via), Some(user), Some(pw)) =
+            (it_env("RM_IT_SENTINEL_SSH"), it_env("RM_IT_SENTINEL_VIA_SSH"), it_env("RM_IT_SSH_USER"), it_env("RM_IT_SSH_PASSWORD"))
+        {
+            let known = it_known_hosts();
+            let (host, port) = split_host_port(&ssh).unwrap();
+            let _ = crate::ssh_tunnel::forget_host_key(&known, &crate::ssh_tunnel::host_id(&host, port));
+            let mut o = opts(&master);
+            o.ssh = Some(SshOptions { host, port, username: user, private_key_path: None });
+            let sec = ExtraSecrets { ssh: Some(pw), sentinel: it_env("RM_IT_SENTINEL_PASSWORD") };
+            let opened = open_connection(&via, auth(), o, sec).await.unwrap();
+            assert_eq!(opened.mode, "sentinel");
+            assert!(opened.link.tunnel.is_some());
+            assert_eq!(ping(&opened).await, "PONG");
+        }
+    }
+
+    /// RM_IT_CLUSTER=seed host:port of a cluster (DB fallback, masters, select_db refusal).
+    /// Optional RM_IT_TLS_CLUSTER=seed of a TLS cluster + RM_IT_TLS_DIR with ca.crt.
+    #[tokio::test]
+    async fn integration_cluster() {
+        use crate::conn_options::TlsOptions;
+        if let Some(seed) = it_env("RM_IT_CLUSTER") {
+            let st = RedisState::new();
+            // A default DB other than 0 is ignored for a cluster (DB 0 only).
+            let opts = ConnectOptions { db: 3, ..Default::default() };
+            let mode = st.connect_with_options("c", "c", &seed, Auth::default(), opts, ExtraSecrets::default()).await.unwrap();
+            assert_eq!(mode, "cluster");
+            let e = st.get_active_entry().await.unwrap();
+            assert_eq!(e.db, 0);
+            assert_eq!(st.get_master_connections().await.unwrap().len(), 3);
+            for i in 0..20 {
+                e.connection.query::<()>(&redis::cmd("SET").arg(format!("rm:it:c:{}", i)).arg(i)).await.unwrap();
+            }
+            assert!(st.select_db("c", 1).await.unwrap_err().contains("database 0"));
+        }
+        if let (Some(seed), Some(dir)) = (it_env("RM_IT_TLS_CLUSTER"), it_env("RM_IT_TLS_DIR")) {
+            let tls = TlsOptions { ca_file: Some(format!("{}/ca.crt", dir)), ..Default::default() };
+            let st = RedisState::new();
+            let opts = ConnectOptions { tls: Some(tls), ..Default::default() };
+            let mode = st.connect_with_options("t", "t", &seed, Auth::default(), opts, ExtraSecrets::default()).await.unwrap();
+            assert_eq!(mode, "cluster");
+            let e = st.get_active_entry().await.unwrap();
+            for i in 0..20 {
+                e.connection.query::<()>(&redis::cmd("SET").arg(format!("rm:it:tc:{}", i)).arg(i)).await.unwrap();
+            }
+            let masters = st.get_master_connections().await.unwrap();
+            assert_eq!(masters.len(), 3);
+            let mut total = 0u64;
+            for (_, mut con) in masters {
+                total += redis::cmd("DBSIZE").query_async::<u64>(&mut con).await.unwrap();
+            }
+            assert!(total >= 20);
+            // Insecure mode on a cluster as well.
+            let insecure = ConnectOptions { tls: Some(TlsOptions { skip_verify: true, ..Default::default() }), ..Default::default() };
+            let o = open_connection(&seed, Auth::default(), insecure, ExtraSecrets::default()).await.unwrap();
+            assert_eq!(o.mode, "cluster");
+        }
     }
 }

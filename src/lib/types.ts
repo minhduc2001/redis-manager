@@ -8,9 +8,23 @@ export interface ConnectionInfo {
 export interface ConnectionTab {
   id: string;
   name: string;
+  /** 'standalone' | 'cluster' | 'sentinel' */
   mode: string;
   is_active: boolean;
   url: string;
+  /** Selected logical database (0 for a cluster). */
+  db?: number;
+  /** Backend-enforced safe mode. */
+  read_only?: boolean;
+  tls?: boolean;
+  ssh?: boolean;
+}
+
+/** Key counts per database for the DB switcher (`get_keyspace`). */
+export interface KeyspaceInfo {
+  current: number;
+  databases: number;
+  counts: { db: number; keys: number }[];
 }
 
 export interface ServerInfo {
@@ -65,6 +79,36 @@ export interface KeyDetail {
   truncated: boolean;
 }
 
+/** TLS (`rediss://`). Certificate paths are files on this machine, read by the backend. */
+export interface TlsSettings {
+  enabled: boolean;
+  /** Accept any certificate (insecure). */
+  skipVerify?: boolean;
+  caFile?: string;
+  certFile?: string;
+  keyFile?: string;
+}
+
+/** SSH local forward. The password / key passphrase lives in the keychain as `<id>__ssh`. */
+export interface SshSettings {
+  enabled: boolean;
+  host: string;
+  port?: number;
+  username: string;
+  authMethod: 'password' | 'key';
+  privateKeyPath?: string;
+  /** True when an SSH password / passphrase is stored in the keychain. */
+  hasSecret?: boolean;
+}
+
+/** Sentinel: the connection's host list is the sentinel list. Password in the keychain as `<id>__sentinel`. */
+export interface SentinelSettings {
+  enabled: boolean;
+  masterName: string;
+  username?: string;
+  hasPassword?: boolean;
+}
+
 export type ConnColor = 'none' | 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
 
 export interface SavedConnection {
@@ -79,5 +123,10 @@ export interface SavedConnection {
   color?: ConnColor;
   /** Safe mode: the backend refuses every write on this connection. */
   readOnly?: boolean;
+  /** Default logical database (standalone / sentinel). */
+  db?: number;
+  tls?: TlsSettings;
+  ssh?: SshSettings;
+  sentinel?: SentinelSettings;
   lastUsedAt?: number;
 }

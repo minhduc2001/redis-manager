@@ -94,6 +94,9 @@ mod tests {
     #[test]
     fn rejects_odd_ids() {
         assert!(validate_id("abc-123_x").is_ok());
+        // Extra secrets of a connection (SSH, sentinel) use suffixed ids.
+        assert!(validate_id("mjx1k2abc123__ssh").is_ok());
+        assert!(validate_id("mjx1k2abc123__sentinel").is_ok());
         assert!(validate_id("").is_err());
         assert!(validate_id("a/b").is_err());
         assert!(validate_id(&"x".repeat(200)).is_err());

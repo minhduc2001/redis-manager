@@ -9,6 +9,7 @@ import type {
   KeyDetail,
   SavedConnection,
   SearchMode,
+  KeyspaceInfo,
 } from '$lib/types';
 import { notifyError, notifySuccess, errorText } from './toast';
 
@@ -90,9 +91,44 @@ export function generateId() {
 
 /** True when the active connection is in read-only (safe) mode. UI hides writes; the backend enforces it. */
 export const activeReadOnly = derived(
-  [savedConnections, activeConnectionId],
-  ([$saved, $id]) => !!$id && !!$saved.find((c) => c.id === $id)?.readOnly
+  [savedConnections, activeConnectionId, connectionTabs],
+  ([$saved, $id, $tabs]) =>
+    !!$id && (!!$saved.find((c) => c.id === $id)?.readOnly || !!$tabs.find((t) => t.id === $id)?.read_only)
 );
+
+/** Keychain ids of the extra secrets of a connection (SSH password / passphrase, sentinel password). */
+export const sshSecretId = (id: string) => `${id}__ssh`;
+export const sentinelSecretId = (id: string) => `${id}__sentinel`;
+
+/** Secrets typed in the form: undefined = keep the stored one, '' = remove it, otherwise replace it. */
+export interface ExtraSecrets {
+  ssh?: string;
+  sentinel?: string;
+}
+
+/** Backend `ConnectOptions` for a saved connection (no secrets). */
+export function connectOptions(conn: SavedConnection) {
+  const tls = conn.tls?.enabled
+    ? {
+        skipVerify: !!conn.tls.skipVerify,
+        caFile: conn.tls.caFile || null,
+        certFile: conn.tls.certFile || null,
+        keyFile: conn.tls.keyFile || null,
+      }
+    : null;
+  const ssh = conn.ssh?.enabled
+    ? {
+        host: conn.ssh.host,
+        port: conn.ssh.port || 22,
+        username: conn.ssh.username,
+        privateKeyPath: conn.ssh.authMethod === 'key' ? conn.ssh.privateKeyPath || null : null,
+      }
+    : null;
+  const sentinel = conn.sentinel?.enabled
+    ? { masterName: conn.sentinel.masterName, username: conn.sentinel.username || null }
+    : null;
+  return { db: conn.db ?? 0, readOnly: !!conn.readOnly, tls, ssh, sentinel };
+}
 
 export function getSaved(id: string): SavedConnection | undefined {
   return get(savedConnections).find((c) => c.id === id);
@@ -102,7 +138,7 @@ export function getSaved(id: string): SavedConnection | undefined {
  * Insert or update by id, with the password going to the OS keychain.
  * `secret`: undefined = keep the stored one, '' = remove it, otherwise replace it.
  */
-export async function saveConnectionWithSecret(conn: SavedConnection, secret?: string) {
+export async function saveConnectionWithSecret(conn: SavedConnection, secret?: string, extra: ExtraSecrets = {}) {
   // `undefined` (not delete) so the merge in saveConnection overwrites any legacy value.
   const next: SavedConnection = { ...conn, password: undefined };
   // A not-yet-migrated plain-text password must move to the keychain, not vanish.
@@ -112,7 +148,28 @@ export async function saveConnectionWithSecret(conn: SavedConnection, secret?: s
     await tauriInvoke('secret_store', { id: conn.id, secret });
     next.hasPassword = secret !== '';
   }
+  if (extra.ssh !== undefined && next.ssh) {
+    await tauriInvoke('secret_store', { id: sshSecretId(conn.id), secret: extra.ssh });
+    next.ssh = { ...next.ssh, hasSecret: extra.ssh !== '' };
+  }
+  if (extra.sentinel !== undefined && next.sentinel) {
+    await tauriInvoke('secret_store', { id: sentinelSecretId(conn.id), secret: extra.sentinel });
+    next.sentinel = { ...next.sentinel, hasPassword: extra.sentinel !== '' };
+  }
   saveConnection(next);
+}
+
+/**
+ * Turn safe mode on/off for a saved connection; applied live (no reconnect)
+ * when the connection is open. The backend is the real guard.
+ */
+export async function setConnectionReadOnly(id: string, readOnly: boolean) {
+  if (get(connectionTabs).some((t) => t.id === id)) {
+    await tauriInvoke('set_read_only', { id, readOnly });
+  }
+  const conn = getSaved(id);
+  if (conn) saveConnection({ ...conn, readOnly });
+  await refreshConnectionTabs();
 }
 
 /** Insert or update non-secret fields by id. */
@@ -136,6 +193,9 @@ export async function removeConnection(id: string) {
     await disconnectRedis(id);
   }
   await tauriInvoke('secret_delete', { id }).catch((e) => notifyError(e));
+  for (const extra of [sshSecretId(id), sentinelSecretId(id)]) {
+    await tauriInvoke('secret_delete', { id: extra }).catch(() => {});
+  }
   savedConnections.update((list) => {
     const next = list.filter((c) => c.id !== id);
     persistSaved(next);
@@ -154,6 +214,15 @@ export async function duplicateConnection(id: string): Promise<SavedConnection |
       notifyError(e);
       copy.hasPassword = false;
     }
+  }
+  // SSH / sentinel secrets are copied backend-side too (never through the UI).
+  if (src.ssh?.hasSecret) {
+    const ok = await tauriInvoke<boolean>('secret_copy', { from: sshSecretId(src.id), to: sshSecretId(copy.id) }).catch(() => false);
+    copy.ssh = { ...src.ssh, hasSecret: ok };
+  }
+  if (src.sentinel?.hasPassword) {
+    const ok = await tauriInvoke<boolean>('secret_copy', { from: sentinelSecretId(src.id), to: sentinelSecretId(copy.id) }).catch(() => false);
+    copy.sentinel = { ...src.sentinel, hasPassword: ok };
   }
   saveConnection(copy);
   return copy;
@@ -239,6 +308,7 @@ async function openBackend(conn: SavedConnection) {
     // Legacy entries may still carry a local password until migrated.
     password: conn.password || null,
     useSavedPassword: !!conn.hasPassword,
+    options: connectOptions(conn),
   });
 }
 
@@ -273,10 +343,43 @@ export async function reconnectSaved(conn: SavedConnection): Promise<void> {
 async function activate(id: string) {
   resetKeyState();
   serverInfo.set(null);
+  keyspaceInfo.set(null);
   activeConnectionId.set(id);
   await tauriInvoke('set_active_connection', { id });
   await Promise.all([refreshConnectionTabs(), refreshServerInfo(), loadKeys('*', true)]);
   persistActiveIds();
+}
+
+// ─── Database switcher ──────────────────────────────────────────────────────
+
+/** Key counts per DB of the active connection (null until loaded). */
+export const keyspaceInfo = writable<KeyspaceInfo | null>(null);
+
+export async function refreshKeyspace() {
+  const id = get(activeConnectionId);
+  if (!id) return;
+  try {
+    const info = await tauriInvoke<KeyspaceInfo>('get_keyspace');
+    if (get(activeConnectionId) === id) keyspaceInfo.set(info);
+  } catch (e) {
+    console.warn('Failed to read keyspace:', e);
+  }
+}
+
+/** Switch the active (standalone / sentinel) connection to another DB and reload its keys. */
+export async function selectDb(db: number) {
+  const id = get(activeConnectionId);
+  if (!id) return;
+  try {
+    isLoading.set(true);
+    await tauriInvoke('select_db', { id, db });
+    resetKeyState();
+    await Promise.all([refreshConnectionTabs(), refreshServerInfo(), refreshKeyspace(), loadKeys('*', true)]);
+  } catch (e) {
+    notifyError(e);
+  } finally {
+    isLoading.set(false);
+  }
 }
 
 export async function autoReconnectLast(): Promise<void> {
@@ -382,16 +485,31 @@ export async function refreshServerInfo() {
 }
 
 /**
- * Returns PING latency in ms; throws with a readable message on failure.
- * Without `password`, `savedId` makes the backend use the keychain password.
+ * Opens a throw-away connection with every option of `conn` and returns PING
+ * latency in ms; throws with a readable message on failure. Secrets typed in
+ * the form are sent once; missing ones come from the keychain entries of `savedId`.
  */
-export async function testConnection(url: string, username?: string, password?: string, savedId?: string): Promise<number> {
+export async function testConnection(
+  conn: SavedConnection,
+  typed: { password?: string; ssh?: string; sentinel?: string },
+  savedId?: string,
+  useSavedPassword = true
+): Promise<number> {
   return await tauriInvoke<number>('test_connection', {
-    url,
-    username: username || null,
-    password: password || null,
-    savedId: password ? null : (savedId ?? null),
+    url: conn.url,
+    username: conn.username || null,
+    password: typed.password || null,
+    savedId: savedId ?? null,
+    useSavedPassword: !typed.password && useSavedPassword,
+    options: connectOptions(conn),
+    sshSecret: typed.ssh || null,
+    sentinelSecret: typed.sentinel || null,
   });
+}
+
+/** Forget the stored SSH host key (after a legitimate server key change). */
+export async function forgetSshHostKey(host: string, port: number): Promise<boolean> {
+  return await tauriInvoke<boolean>('ssh_forget_host_key', { host, port });
 }
 
 // ─── Keys ───────────────────────────────────────────────────────────────────

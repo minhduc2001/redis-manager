@@ -20,6 +20,7 @@
     searchPattern,
     filterByFolder,
     activeConnectionId,
+    activeReadOnly,
   } from '$lib/stores/redis';
   import { notifySuccess } from '$lib/stores/toast';
   import {
@@ -71,6 +72,7 @@
     searchBar?.focus();
   }
   export function openCreate() {
+    if ($activeReadOnly) return;
     createPrefix = currentFolderPrefix();
     showCreate = true;
   }
@@ -187,7 +189,7 @@
   }
 
   function askDelete(names: string[]) {
-    if (names.length) pendingDelete = names;
+    if (names.length && !$activeReadOnly) pendingDelete = names;
   }
 
   async function doDelete() {
@@ -319,7 +321,14 @@
             { separator: true },
             { label: `Delete ${row.node.count} loaded keys…`, icon: 'trash', danger: true, action: () => askDelete(collectKeys(row.node)) },
           ];
-    menu = { x: e.clientX, y: e.clientY, items };
+    menu = { x: e.clientX, y: e.clientY, items: $activeReadOnly ? withoutWrites(items) : items };
+  }
+
+  /** Read-only mode: drop create / delete entries (and a separator left dangling at the end). */
+  function withoutWrites(items: MenuItem[]): MenuItem[] {
+    const out = items.filter((i) => i.icon !== 'trash' && i.icon !== 'plus');
+    while (out.length && out[out.length - 1].separator) out.pop();
+    return out;
   }
 
   function typeClass(t: string) {
@@ -366,7 +375,9 @@
           <Icons name={expanded.size === 0 ? 'expand' : 'collapse'} size={12} />
         </button>
       {/if}
-      <button class="icon-btn" on:click={openCreate} title="New key (Ctrl+N)"><Icons name="plus" size={14} /></button>
+      {#if !$activeReadOnly}
+        <button class="icon-btn" on:click={openCreate} title="New key (Ctrl+N)"><Icons name="plus" size={14} /></button>
+      {/if}
       <button class="icon-btn" on:click={handleRefresh} title="Reload keys (F5)">
         <span class:animate-spin={$isLoading}><Icons name="refresh" size={13} /></span>
       </button>
@@ -380,9 +391,11 @@
         <button class="btn btn-sm" on:click={() => copyText([...$selectedKeys].join('\n'), `Copied ${$selectedKeys.size} key names`)}>
           <Icons name="copy" size={12} /> Copy
         </button>
-        <button class="btn btn-sm btn-danger" on:click={() => askDelete([...$selectedKeys])}>
-          <Icons name="trash" size={12} /> Delete {$selectedKeys.size.toLocaleString()}
-        </button>
+        {#if !$activeReadOnly}
+          <button class="btn btn-sm btn-danger" on:click={() => askDelete([...$selectedKeys])}>
+            <Icons name="trash" size={12} /> Delete {$selectedKeys.size.toLocaleString()}
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
@@ -410,7 +423,9 @@
         {:else}
           <Icons name="database" size={22} />
           <span>This database is empty</span>
-          <button class="btn btn-sm" on:click={openCreate}><Icons name="plus" size={12} /> New key</button>
+          {#if !$activeReadOnly}
+            <button class="btn btn-sm" on:click={openCreate}><Icons name="plus" size={12} /> New key</button>
+          {/if}
         {/if}
       </div>
     {:else}

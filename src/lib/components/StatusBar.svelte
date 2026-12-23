@@ -8,9 +8,14 @@
     refreshServerInfo,
     keys,
     hasMore,
+    activeReadOnly,
+    keyspaceInfo,
+    refreshKeyspace,
+    selectDb,
   } from '$lib/stores/redis';
   import { connColor, colorVar } from '$lib/connColors';
   import Icons from './Icons.svelte';
+  import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
 
   let refreshing = false;
   const REFRESH_MS = 30_000;
@@ -30,6 +35,32 @@
   $: tab = $connectionTabs.find((t) => t.id === $activeConnectionId);
   $: color = connColor(saved ?? (tab ? { name: tab.name } : null));
   $: info = $serverInfo;
+
+  // ─── DB switcher (standalone / sentinel) ────────────
+  let dbMenu: { x: number; y: number; items: MenuItem[] } | null = null;
+
+  async function openDbMenu(e: MouseEvent) {
+    const x = e.clientX;
+    const y = e.clientY - 4;
+    await refreshKeyspace();
+    const ks = $keyspaceInfo;
+    const current = tab?.db ?? ks?.current ?? 0;
+    const counts = new Map((ks?.counts ?? []).map((c) => [c.db, c.keys]));
+    // The default 16 databases (or fewer), plus any higher one that holds keys.
+    const shown = new Set<number>();
+    for (let i = 0; i < Math.min(ks?.databases ?? 16, 16); i++) shown.add(i);
+    counts.forEach((_, db) => shown.add(db));
+    shown.add(current);
+    const items: MenuItem[] = [...shown]
+      .sort((a, b) => a - b)
+      .map((db) => ({
+        label: `db${db}`,
+        icon: db === current ? 'check' : undefined,
+        hint: counts.has(db) ? `${(counts.get(db) ?? 0).toLocaleString()} keys` : 'empty',
+        action: db === current ? undefined : () => selectDb(db),
+      }));
+    dbMenu = { x, y, items };
+  }
 
   function fmtNum(s?: string) {
     const n = Number(s);
@@ -52,6 +83,16 @@
       <span class="name">{saved?.name ?? tab.name}</span>
       <span class="dim">{tab.mode}{#if info && info.nodes > 1} · {info.nodes} masters{/if}</span>
     </div>
+    {#if tab.mode !== 'cluster'}
+      <button class="seg btn-seg db" on:click={openDbMenu} title="Database — click to switch">
+        db{tab.db ?? 0}<Icons name="chevron-up" size={10} />
+      </button>
+    {/if}
+    {#if $activeReadOnly}
+      <div class="seg ro" title="Read-only (safe mode): every write is refused"><Icons name="lock" size={11} />Read-only</div>
+    {/if}
+    {#if tab.tls}<div class="seg dim" title="TLS encrypted"><Icons name="shield" size={11} />TLS</div>{/if}
+    {#if tab.ssh}<div class="seg dim" title="Through an SSH tunnel"><Icons name="tunnel" size={11} />SSH</div>{/if}
     {#if info}
       <div class="seg dim" title="Redis version">v{info.version}</div>
       {#if info.role && info.role !== 'master' && info.role !== 'N/A'}
@@ -80,6 +121,10 @@
     </button>
   {/if}
 </footer>
+
+{#if dbMenu}
+  <ContextMenu x={dbMenu.x} y={dbMenu.y} items={dbMenu.items} onClose={() => (dbMenu = null)} />
+{/if}
 
 <style>
   .statusbar {
@@ -119,4 +164,7 @@
     border-radius: 3px;
   }
   .btn-seg:hover { background: var(--bg-hover); }
+  .db { font-family: var(--font-mono); color: var(--text-secondary); gap: 3px; }
+  .ro { color: var(--warning); }
+  .seg.ro :global(svg) { color: var(--warning); }
 </style>
