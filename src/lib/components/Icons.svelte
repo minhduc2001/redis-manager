@@ -72,6 +72,18 @@
     <circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />
   {:else if name === 'play'}
     <polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none" />
+  {:else if name === 'pause'}
+    <rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" />
+  {:else if name === 'retry'}
+    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" />
+  {:else if name === 'promote'}
+    <circle cx="12" cy="12" r="10" /><path d="m16 12-4-4-4 4" /><path d="M12 16V8" />
+  {:else if name === 'queue'}
+    <rect x="3" y="4" width="18" height="4" rx="1" /><rect x="3" y="10" width="18" height="4" rx="1" /><rect x="3" y="16" width="18" height="4" rx="1" />
+  {:else if name === 'eraser'}
+    <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" /><path d="M22 21H7" /><path d="m5 11 9 9" />
+  {:else if name === 'arrow-left'}
+    <path d="m12 19-7-7 7-7" /><path d="M19 12H5" />
   {:else if name === 'bolt'}
     <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
   {:else if name === 'layers'}
@@ -117,8 +129,18 @@
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
   {:else if name === 'external'}
     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" />
+  {:else if name === 'lock'}
+    <rect width="16" height="11" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" />
+  {:else if name === 'shield'}
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+  {:else if name === 'tunnel'}
+    <path d="M4 20V11a8 8 0 0 1 16 0v9" /><path d="M9 20v-6a3 3 0 0 1 6 0v6" />
   {:else if name === 'grip'}
     <circle cx="9" cy="6" r="1" /><circle cx="9" cy="12" r="1" /><circle cx="9" cy="18" r="1" /><circle cx="15" cy="6" r="1" /><circle cx="15" cy="12" r="1" /><circle cx="15" cy="18" r="1" />
+  {:else if name === 'bars'}
+    <path d="M3 3v18h18" /><path d="M7 16h8" /><path d="M7 11h12" /><path d="M7 6h3" />
+  {:else if name === 'stop'}
+    <rect x="6" y="6" width="12" height="12" rx="1.5" />
   {/if}
 </svg>
 

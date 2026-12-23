@@ -18,12 +18,14 @@
     addZSetMember,
     deleteZSetMember,
     deleteSelectedKeys,
+    activeReadOnly,
     loadKeyDetail,
   } from '$lib/stores/redis';
   import { notifySuccess } from '$lib/stores/toast';
   import type { HashField, ZSetMember } from '$lib/types';
   import Icons from './Icons.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import StreamView from './StreamView.svelte';
 
   const MAX_HIGHLIGHT = 300_000;
   const PAGE = 200;
@@ -33,10 +35,13 @@
     (s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const reEsc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+  /** Match on the raw text, then escape each piece (never matches inside an entity like &amp;). */
   function highlightText(text: string, q: string): string {
-    const t = esc(text);
-    if (!q) return t;
-    return t.replace(new RegExp(`(${reEsc(esc(q))})`, 'gi'), '<mark>$1</mark>');
+    if (!q) return esc(text);
+    return (text ?? '')
+      .split(new RegExp(`(${reEsc(q)})`, 'gi'))
+      .map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part)))
+      .join('');
   }
   function highlightHtml(html: string, q: string): string {
     if (!q) return html;
@@ -173,11 +178,23 @@
     d?.value.type === 'ZSet'
       ? (d.value.data as ZSetMember[]).filter((r) => !ql || r.member.toLowerCase().includes(ql) || String(r.score).includes(ql))
       : [];
-  $: loadedCount = d && d.value.type !== 'String' && d.value.type !== 'Unknown' ? (d.value.data as unknown[]).length : 0;
+  $: loadedCount =
+    d?.value.type === 'Stream'
+      ? d.value.data.entries.length
+      : d && d.value.type !== 'String' && d.value.type !== 'Unknown'
+        ? (d.value.data as unknown[]).length
+        : 0;
   $: shownCount = d?.value.type === 'Hash' ? hashRows.length : d?.value.type === 'ZSet' ? zRows.length : listRows.length;
 
   // ─── actions ──────────────────────────────────────────
+  // Read-only (safe) mode: write controls are hidden and any open editor closes.
+  $: if ($activeReadOnly) {
+    renaming = editing = editingTtl = adding = false;
+    rowEdit = null;
+  }
+
   function arm(id: string, fn: () => void) {
+    if ($activeReadOnly) return;
     if (armed === id) {
       armed = null;
       clearTimeout(armTimer);
@@ -190,7 +207,7 @@
   }
 
   async function startRename() {
-    if (!d) return;
+    if (!d || $activeReadOnly) return;
     newName = d.key;
     renaming = true;
     await tick();
@@ -207,7 +224,7 @@
   }
 
   async function startTtl() {
-    if (!d) return;
+    if (!d || $activeReadOnly) return;
     ttlInput = liveTtl > 0 ? String(liveTtl) : '';
     editingTtl = true;
     await tick();
@@ -222,7 +239,7 @@
   }
 
   function startEdit() {
-    if (!d || d.value.type !== 'String' || d.truncated) return;
+    if (!d || d.value.type !== 'String' || d.truncated || $activeReadOnly) return;
     editValue = strVal;
     editing = true;
   }
@@ -238,6 +255,7 @@
   $: editIsJson = editing && parseJson(editValue) !== undefined;
 
   function startRowEdit(id: string, a: string, b: string) {
+    if ($activeReadOnly) return;
     rowEdit = { id, a, b };
     expandedRow = null;
   }
@@ -259,6 +277,7 @@
   }
 
   async function openAdd() {
+    if ($activeReadOnly) return;
     adding = true;
     addA = d?.value.type === 'ZSet' ? '0' : '';
     addB = '';
@@ -298,6 +317,7 @@
     if (!d) return '';
     if (d.value.type === 'String') return strVal;
     if (d.value.type === 'Hash') return JSON.stringify(Object.fromEntries((d.value.data as HashField[]).map((r) => [r.field, r.value])), null, 2);
+    if (d.value.type === 'Stream') return JSON.stringify(d.value.data.entries.map((e) => ({ id: e.id, fields: e.fields })), null, 2);
     return JSON.stringify(d.value.data, null, 2);
   }
 
@@ -341,7 +361,7 @@
 
 <svelte:window on:keydown={onKey} />
 
-<div class="kd">
+<div class="kd" class:ro={$activeReadOnly}>
   {#if $isLoadingDetail}<div class="progress"></div>{/if}
 
   {#if !d}
@@ -383,16 +403,16 @@
           <h2 class="key selectable" title={d.key}>{d.key}</h2>
           <div class="actions">
             <button class="icon-btn" on:click={() => copy(d?.key ?? '', 'Key name copied')} title="Copy key name"><Icons name="copy" size={13} /></button>
-            <button class="icon-btn" on:click={startRename} title="Rename (F2)"><Icons name="edit" size={13} /></button>
+            <button class="icon-btn w" on:click={startRename} title="Rename (F2)"><Icons name="edit" size={13} /></button>
             <button class="icon-btn" on:click={() => d && loadKeyDetail(d.key)} title="Reload"><Icons name="refresh" size={13} /></button>
-            <button class="icon-btn danger" on:click={() => (showDeleteKey = true)} title="Delete key"><Icons name="trash" size={13} /></button>
+            <button class="icon-btn danger w" on:click={() => (showDeleteKey = true)} title="Delete key"><Icons name="trash" size={13} /></button>
           </div>
         {/if}
       </div>
 
       <div class="meta">
         <span class="chip" title="Size">
-          {d.key_type === 'string' ? fmtBytes(d.size) : `${d.size.toLocaleString()} ${d.key_type === 'hash' ? 'fields' : 'items'}`}
+          {d.key_type === 'string' ? fmtBytes(d.size) : `${d.size.toLocaleString()} ${d.key_type === 'hash' ? 'fields' : d.key_type === 'stream' ? 'entries' : 'items'}`}
         </span>
         {#if editingTtl}
           <span class="ttl-edit">
@@ -447,9 +467,9 @@
             on:keydown={(e) => { if (e.key === 'Escape' && filter) { e.stopPropagation(); filter = ''; } }}
           />
           {#if q}
-            <span class="matches" class:none={(d.value.type === 'String' ? strMatches : shownCount) === 0}>
+            {#if d.value.type !== 'Stream'}<span class="matches" class:none={(d.value.type === 'String' ? strMatches : shownCount) === 0}>
               {#if d.value.type === 'String'}{strMatches} match{strMatches === 1 ? '' : 'es'}{:else}{shownCount} / {loadedCount}{/if}
-            </span>
+            </span>{/if}
             <button class="icon-btn tiny" on:click={() => (filter = '')}><Icons name="close" size={10} /></button>
           {/if}
         </div>
@@ -463,14 +483,14 @@
           {/if}
           <button class="icon-btn" class:active={wrap} on:click={() => (wrap = !wrap)} title="Word wrap"><Icons name="wrap" size={13} /></button>
           <button class="btn btn-sm" on:click={() => copy(valueForCopy(), 'Value copied')}><Icons name="copy" size={12} /> Copy</button>
-          <button class="btn btn-sm" on:click={startEdit} disabled={d.truncated} title={d.truncated ? 'Value too large to edit here' : 'Edit value'}>
+          <button class="btn btn-sm w" on:click={startEdit} disabled={d.truncated} title={d.truncated ? 'Value too large to edit here' : 'Edit value'}>
             <Icons name="edit" size={12} /> Edit
           </button>
         {:else}
           <button class="btn btn-sm" on:click={() => copy(valueForCopy(), 'Copied as JSON')} title="Copy loaded items as JSON"><Icons name="copy" size={12} /> Copy</button>
-          <button class="btn btn-sm" on:click={openAdd}>
+          <button class="btn btn-sm w" on:click={openAdd}>
             <Icons name="plus" size={12} />
-            {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : 'Add member'}
+            {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : d.value.type === 'Stream' ? 'Add entry' : 'Add member'}
           </button>
         {/if}
       </div>
@@ -551,8 +571,8 @@
                   {/if}
                   <span class="c-act">
                     <button class="icon-btn" on:click|stopPropagation={() => copy(r.value, 'Value copied')} title="Copy value"><Icons name="copy" size={12} /></button>
-                    <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, r.field, r.value)} title="Edit"><Icons name="edit" size={12} /></button>
-                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && removeHashField(d.key, r.field))} title={armed === id ? 'Click again to delete' : 'Delete field'}>
+                    <button class="icon-btn w" on:click|stopPropagation={() => startRowEdit(id, r.field, r.value)} title="Edit"><Icons name="edit" size={12} /></button>
+                    <button class="icon-btn danger w" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && removeHashField(d.key, r.field))} title={armed === id ? 'Click again to delete' : 'Delete field'}>
                       <Icons name={armed === id ? 'check' : 'trash'} size={12} />
                     </button>
                   </span>
@@ -585,9 +605,9 @@
                   <span class="c-act">
                     <button class="icon-btn" on:click|stopPropagation={() => copy(r.v, 'Copied')} title="Copy"><Icons name="copy" size={12} /></button>
                     {#if kind === 'List'}
-                      <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, '', r.v)} title="Edit (LSET)"><Icons name="edit" size={12} /></button>
+                      <button class="icon-btn w" on:click|stopPropagation={() => startRowEdit(id, '', r.v)} title="Edit (LSET)"><Icons name="edit" size={12} /></button>
                     {/if}
-                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && (kind === 'List' ? deleteListIndex(d.key, r.i) : deleteSetMember(d.key, r.v)))} title={armed === id ? 'Click again to delete' : 'Delete'}>
+                    <button class="icon-btn danger w" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && (kind === 'List' ? deleteListIndex(d.key, r.i) : deleteSetMember(d.key, r.v)))} title={armed === id ? 'Click again to delete' : 'Delete'}>
                       <Icons name={armed === id ? 'check' : 'trash'} size={12} />
                     </button>
                   </span>
@@ -619,8 +639,8 @@
                   {/if}
                   <span class="c-act">
                     <button class="icon-btn" on:click|stopPropagation={() => copy(r.member, 'Copied')} title="Copy member"><Icons name="copy" size={12} /></button>
-                    <button class="icon-btn" on:click|stopPropagation={() => startRowEdit(id, String(r.score), r.member)} title="Edit score"><Icons name="edit" size={12} /></button>
-                    <button class="icon-btn danger" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && deleteZSetMember(d.key, r.member))} title={armed === id ? 'Click again to delete' : 'Delete member'}>
+                    <button class="icon-btn w" on:click|stopPropagation={() => startRowEdit(id, String(r.score), r.member)} title="Edit score"><Icons name="edit" size={12} /></button>
+                    <button class="icon-btn danger w" class:armed={armed === id} on:click|stopPropagation={() => arm(id, () => d && deleteZSetMember(d.key, r.member))} title={armed === id ? 'Click again to delete' : 'Delete member'}>
                       <Icons name={armed === id ? 'check' : 'trash'} size={12} />
                     </button>
                   </span>
@@ -638,6 +658,9 @@
             <button class="btn btn-sm" on:click={() => (limit += PAGE * 2)}>Show more ({limit.toLocaleString()} of {shownCount.toLocaleString()})</button>
           </div>
         {/if}
+
+      {:else if d.value.type === 'Stream'}
+        <StreamView detail={d} {filter} bind:adding readOnly={$activeReadOnly} />
 
       {:else}
         <div class="unsupported">
@@ -917,4 +940,7 @@
     border-radius: var(--radius-md);
     font-size: 12px;
   }
+  /* Read-only (safe) mode */
+  .kd.ro .w { display: none !important; }
+  .kd.ro .chip.clickable { pointer-events: none; }
 </style>

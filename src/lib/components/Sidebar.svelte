@@ -152,7 +152,10 @@
       >
         <span class="tag" style="background: {colorVar(connColor(c))}"></span>
         <div class="conn-text">
-          <span class="conn-name">{c.name}</span>
+          <span class="conn-name">
+            {c.name}
+            {#if c.readOnly}<span class="ro" title="Read-only (safe mode)"><Icons name="lock" size={10} /></span>{/if}
+          </span>
           <span class="conn-host">{hostLabel(c.url)}</span>
         </div>
         <div class="conn-right">
@@ -347,4 +350,5 @@
   }
   .footer:hover { color: var(--text-secondary); }
   .ver { font-family: var(--font-mono); font-size: 10.5px; }
+  .ro { display: inline-flex; vertical-align: -1px; margin-left: 4px; color: var(--warning); }
 </style>

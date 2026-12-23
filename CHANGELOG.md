@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.3.0
+
+### Tính năng mới
+- **Kết nối nâng cao**:
+  - TLS (`rediss://`), file CA, chứng chỉ client (mTLS), tuỳ chọn bỏ kiểm tra chứng chỉ.
+  - SSH tunnel (mật khẩu hoặc private key ed25519/RSA/ECDSA có passphrase), kiểm tra host key (trust on first use). TLS qua SSH kiểm tra đúng tên host thật.
+  - Redis Sentinel (nhiều sentinel, tự bỏ qua sentinel chết, mật khẩu sentinel riêng).
+  - Chọn DB mặc định cho từng connection và đổi DB nhanh trên status bar (kèm số key mỗi DB).
+  - Form kết nối chia tab General / TLS / SSH tunnel / Advanced.
+- **Chế độ chỉ đọc (safe mode)**: chặn mọi lệnh ghi ngay ở backend, kể cả trong CLI (hỏi Redis cờ `write` của lệnh). Tự bật cho connection tag đỏ hoặc tên chứa "prod".
+- **Redis Streams**: xem entry mới nhất trước, phân trang, thêm/xoá entry, consumer group (pending, lag).
+- **Phân tích bộ nhớ (Memory)**: quét toàn bộ keyspace kể cả cluster, gom theo prefix (tự gom ID thành `*`), top key lớn nhất, key không có TTL, xuất CSV. Chế độ nhẹ tay cho production.
+- **BullMQ dashboard (Queues)**: tự tìm queue, số job theo trạng thái, xem chi tiết job/log/stacktrace; retry, promote, remove, pause/resume, clean (BullMQ 5, dùng Lua script chính thức). Bull/BullMQ cũ chỉ xem.
+
+### Bảo mật
+- Mật khẩu đã lưu được gắn với đúng server của nó; dùng cho host khác phải xác nhận bằng hộp thoại hệ điều hành.
+- Truy cập keychain được tuần tự hoá (sửa lỗi Windows Credential Manager đôi khi báo mất mật khẩu khi mở nhiều connection cùng lúc).
+- CLI chặn `SELECT`, `MULTI`, `SUBSCRIBE`, `MONITOR` vì làm hỏng kết nối dùng chung.
+
+### Sửa lỗi
+- Kết nối thiếu mật khẩu giờ báo lỗi NOAUTH ngay thay vì báo thành công.
+- Dữ liệu Queues/Memory được làm mới khi đổi DB hoặc connection.
+- Panel bên phải luôn đủ rộng ở cửa sổ nhỏ; bảng tự ẩn cột phụ khi hẹp.
+- Không còn tạo trùng connection khi bấm đúp; hỏi trước khi bỏ thay đổi chưa lưu.
+
+## v0.2.0
+
+- Giao diện mới (theme trung tính, không gradient/glow), Connection Manager có sửa/nhân bản/test connection, modal không tự đóng khi click ra ngoài.
+- Cây key ảo hoá chịu được hàng triệu key, phím tắt, menu chuột phải; search tự quét tiếp cho đến khi đủ kết quả.
+- Mật khẩu lưu trong keychain của hệ điều hành; bật Content Security Policy.
+- SCAN chia nhỏ có giới hạn thời gian để không chặn Redis production; nhiều sửa lỗi lõi (mất key khi scan, timeout kết nối, ký tự đặc biệt trong mật khẩu, `RENAMENX`, giữ TTL khi sửa value).
+
 ## v0.1.5
 
 ### Features & Improvements

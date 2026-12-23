@@ -1,6 +1,6 @@
 [package]
 name = "redis-manager"
-version = "0.2.0"
+version = "0.3.0"
 description = "Redis Manager - A lightweight Redis management tool"
 authors = ["you"]
 edition = "2021"
@@ -19,9 +19,26 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "cluster-async", "tokio-rustls-comp", "tls-rustls-insecure"] }
+# TLS via rustls + ring (no OpenSSL, no cmake/NASM). Listed directly to pin the ring crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# SSH tunnels: pure Rust, ring backend (the default aws-lc-rs backend needs cmake/NASM on Windows).
+russh = { version = "0.67", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
+# TLS through an SSH tunnel: our own handshake so the certificate is checked
+# against the Redis host name, not the local forward (same versions as redis-rs uses).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.7"
+rustls-pemfile = "2"
+# Saved-secret binding: SHA-256 of the server a secret belongs to.
+sha2 = "0.10"
+# Native (not webview) confirmation before a saved secret is moved to another server.
+tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+# Mock runtime: the QA tests invoke the real command handler through IPC.
+tauri = { version = "2", features = ["test"] }
 
 # Connection passwords live in the OS credential store, never in the webview's storage.
 [target.'cfg(target_os = "windows")'.dependencies]

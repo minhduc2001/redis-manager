@@ -40,6 +40,7 @@ pub enum KeyValue {
     List(Vec<String>),
     Set(Vec<String>),
     ZSet(Vec<ZSetMember>),
+    Stream(super::streams::StreamData),
     Unknown(String),
 }
 
@@ -293,14 +294,20 @@ pub async fn get_key_detail(
         .invoke_script(detail_script(), &[&key], &[limit.to_string(), MAX_STRING_BYTES.to_string()])
         .await;
 
-    match res {
+    let mut detail = match res {
         Ok((key_type, _, _, _, _)) if key_type == "none" => {
-            Err(format!("Key '{}' does not exist or has expired", key))
+            return Err(format!("Key '{}' does not exist or has expired", key))
         }
-        Ok((key_type, ttl, size, raw, truncated)) => Ok(build_detail(&key, key_type, ttl, size, raw, truncated == 1)),
-        Err(e) if is_connection_error(&e) => Err(e.to_string()),
-        Err(_) => key_detail_fallback(&conn, &key, limit).await,
+        Ok((key_type, ttl, size, raw, truncated)) => build_detail(&key, key_type, ttl, size, raw, truncated == 1),
+        Err(e) if is_connection_error(&e) => return Err(e.to_string()),
+        Err(_) => key_detail_fallback(&conn, &key, limit).await?,
+    };
+    if detail.key_type == "stream" {
+        let data = super::streams::load_stream(&conn, &key).await?;
+        detail.size = data.length as usize;
+        detail.value = KeyValue::Stream(data);
     }
+    Ok(detail)
 }
 
 // ─── Scanning ───────────────────────────────────────────────────────────────
@@ -527,8 +534,9 @@ pub async fn search_keys(
 
 // ─── Mutations ──────────────────────────────────────────────────────────────
 
+/// Run a mutating command (refused on read-only connections).
 async fn exec(state: &State<'_, RedisState>, cmd: &redis::Cmd) -> Result<redis::Value, String> {
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     conn.query::<redis::Value>(cmd).await.map_err(e2s)
 }
 
@@ -570,7 +578,7 @@ pub async fn rename_hash_field(
     new_field: String,
     value: String,
 ) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HSET").arg(&key).arg(&new_field).arg(&value).ignore()
@@ -583,7 +591,7 @@ pub async fn delete_keys(state: State<'_, RedisState>, keys: Vec<String>) -> Res
     if keys.is_empty() {
         return Ok(0);
     }
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     match &conn {
         RedisConnection::Standalone(_) => {
             let mut total = 0u64;
@@ -701,7 +709,7 @@ pub async fn create_key(
     if key.is_empty() {
         return Err("Key name cannot be empty".to_string());
     }
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
 
     if int_of(conn.query(redis::cmd("EXISTS").arg(&key)).await.map_err(e2s)?) > 0 {
         return Err(format!("Key '{}' already exists", key));
@@ -756,11 +764,11 @@ pub async fn create_key(
 
 #[tauri::command]
 pub async fn execute_command(state: State<'_, RedisState>, command: String) -> Result<String, String> {
-    let conn = state.get_active_connection().await?;
     let parts = parse_command_line(&command)?;
     if parts.is_empty() {
         return Err("Empty command".to_string());
     }
+    let conn = state.ensure_command_allowed(&parts).await?;
     let mut cmd = redis::cmd(&String::from_utf8_lossy(&parts[0]).to_uppercase());
     for arg in &parts[1..] {
         cmd.arg(arg.as_slice());
@@ -937,6 +945,7 @@ mod tests {
     async fn integration_scan_and_detail() {
         use crate::redis_client::Auth;
         let Ok(url) = std::env::var("REDIS_TEST_URL") else { return };
+        let _serial = crate::test_support::REDIS_TEST_URL_LOCK.lock().await;
         let st = RedisState::new();
         st.connect("t", "t", &url, Auth::default()).await.unwrap();
         let conn = st.get_active_connection().await.unwrap();
