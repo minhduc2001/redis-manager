@@ -63,7 +63,11 @@ struct Ui {
 }
 
 fn ui() -> Ui {
-    let app = redis_manager_lib::with_commands(mock_builder())
+    ui_with(|b| b)
+}
+
+fn ui_with(setup: impl FnOnce(tauri::Builder<MockRuntime>) -> tauri::Builder<MockRuntime>) -> Ui {
+    let app = setup(redis_manager_lib::with_commands(mock_builder()))
         .build(mock_context(noop_assets()))
         .expect("mock app");
     let wv = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("mock webview");
@@ -257,10 +261,10 @@ const READ_COMMANDS: [&str; 14] = [
 ];
 
 /// Commands that manage the app's own connections / keychain, never Redis data.
-const LOCAL_COMMANDS: [&str; 12] = [
+const LOCAL_COMMANDS: [&str; 14] = [
     "connect_redis", "disconnect_redis", "set_active_connection", "rename_connection", "set_read_only",
     "test_connection", "select_db", "ssh_forget_host_key", "secret_store", "secret_delete", "secret_copy",
-    "secret_exists",
+    "secret_exists", "secret_bind_legacy", "secret_rebind",
 ];
 
 /// Every command of the handler is classified above: a new command fails this
@@ -798,8 +802,11 @@ fn secrets_never_reach_the_webview() {
     }
     let _cleanup = Cleanup(&ui, ids.to_vec());
     let secret = env("RM_IT_SENTINEL_MASTER_PASSWORD").unwrap_or_else(|| format!("qa-not-a-password-{}", std::process::id()));
-    ui.ok("secret_store", json!({ "id": id, "secret": secret }));
-    ui.ok("secret_store", json!({ "id": ids[1], "secret": "ssh-secret-qa" }));
+    // Secrets are stored for the connection they belong to.
+    let master_target = json!({ "url": "127.0.0.1:6411" });
+    let ssh_target = json!({ "url": "127.0.0.1:6411", "options": { "ssh": { "host": "127.0.0.1", "port": 2202, "username": "tester" } } });
+    ui.ok("secret_store", json!({ "id": id, "secret": secret, "target": master_target }));
+    ui.ok("secret_store", json!({ "id": ids[1], "secret": "ssh-secret-qa", "target": ssh_target }));
     assert_eq!(ui.ok("secret_exists", json!({ "id": id })), true);
     assert_eq!(ui.ok("secret_copy", json!({ "from": id, "to": copy })), true);
     assert_eq!(ui.ok("secret_copy", json!({ "from": ids[1], "to": ids[4] })), true);
@@ -820,12 +827,11 @@ fn secrets_never_reach_the_webview() {
         ] {
             replies.push(ui.ok(c, a));
         }
-        // Without useSavedPassword the backend does not read the keychain.
-        ui.ok("connect_redis", json!({ "id": copy, "name": "c", "url": master }));
-        ui.ok("set_active_connection", json!({ "id": copy }));
-        let err = ui.cli("DBSIZE").unwrap_err();
-        assert!(err.contains("NOAUTH") || err.contains("Authentication"), "{}", err);
-        ui.ok("disconnect_redis", json!({ "id": copy }));
+        // Without useSavedPassword the backend does not read the keychain, and
+        // connecting without the password fails right away (PING after open).
+        let err = ui.call("connect_redis", json!({ "id": copy, "name": "c", "url": master })).unwrap_err();
+        assert!(err.contains("NOAUTH") && err.contains("requires authentication"), "{}", err);
+        assert!(ui.call("test_connection", json!({ "url": master })).unwrap_err().contains("NOAUTH"));
         ui.ok("disconnect_redis", json!({ "id": id }));
     }
     for (c, a) in [("secret_exists", json!({ "id": id })), ("secret_copy", json!({ "from": id, "to": copy }))] {
@@ -840,45 +846,135 @@ fn secrets_never_reach_the_webview() {
     }
 }
 
-/// OPEN FINDING (not fixed, design decision): the webview cannot read a stored
-/// password, but it can make the backend *send* it to any host: `test_connection`
-/// / `connect_redis` take a saved id and an arbitrary url. Script injected into
-/// the webview could exfiltrate every saved password this way. Fails today;
-/// run with `cargo test --test qa_ipc -- --ignored` and REDIS_MANAGER_KEYCHAIN_TEST=1.
+/// A "rogue server" on 127.0.0.1:0 that records every connection and what the
+/// client sent first. `finish()` collects them once the IPC calls returned.
+struct Rogue {
+    listener: std::net::TcpListener,
+    addr: std::net::SocketAddr,
+}
+
+impl Rogue {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        Rogue { listener, addr }
+    }
+
+    /// (connections accepted, bytes received)
+    fn finish(&self) -> (usize, String) {
+        use std::io::Read;
+        let (mut n, mut got) = (0, String::new());
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            match self.listener.accept() {
+                Ok((mut s, _)) => {
+                    n += 1;
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                    let mut buf = vec![0u8; 4096];
+                    let r = s.read(&mut buf).unwrap_or(0);
+                    got.push_str(&String::from_utf8_lossy(&buf[..r]));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        (n, got)
+    }
+}
+
+/// Saved secrets (Redis password, SSH password / passphrase, sentinel password)
+/// are bound to the target they were stored for: a webview script that names a
+/// saved id with another host gets a refusal, and the backend opens no socket.
+/// Only keychain ids created and deleted here (REDIS_MANAGER_KEYCHAIN_TEST=1).
 #[test]
-#[ignore = "open finding: saved secrets can be sent to an arbitrary host"]
 fn saved_password_is_only_sent_to_its_own_server() {
     if env("REDIS_MANAGER_KEYCHAIN_TEST").is_none() {
         return;
     }
-    use std::io::Read;
     let ui = ui();
     let id = format!("qaexfil{}", std::process::id());
-    let secret = format!("exfil-canary-{}", std::process::id());
-    ui.ok("secret_store", json!({ "id": id, "secret": secret }));
-    // A "rogue server" that records what the client sends.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let rogue = listener.local_addr().unwrap().to_string();
-    let reader = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut buf = vec![0u8; 4096];
-        let n = s.read(&mut buf).unwrap_or(0);
-        String::from_utf8_lossy(&buf[..n]).into_owned()
-    });
-    let _ = ui.call("test_connection", json!({ "url": rogue, "savedId": id }));
-    let received = reader.join().unwrap();
-    ui.ok("secret_delete", json!({ "id": id }));
-    assert!(!received.contains(&secret), "the stored password was sent to an arbitrary host: {:?}", received);
+    let (ssh_id, sent_id) = (format!("{}__ssh", id), format!("{}__sentinel", id));
+    struct Cleanup<'a>(&'a Ui, Vec<String>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            for i in &self.1 {
+                let _ = self.0.call("secret_delete", json!({ "id": i }));
+            }
+        }
+    }
+    let _cleanup = Cleanup(&ui, vec![id.clone(), ssh_id.clone(), sent_id.clone()]);
+    let canary = format!("exfil-canary-{}", std::process::id());
+    // The real connection (never contacted by this test).
+    let bastion = json!({ "host": "bastion.invalid", "port": 22, "username": "ops" });
+    let real = json!({ "url": "redis.invalid:6379", "options": { "ssh": bastion, "sentinel": { "masterName": "m" } } });
+    for i in [&id, &ssh_id, &sent_id] {
+        ui.ok("secret_store", json!({ "id": i, "secret": canary, "target": real }));
+    }
+
+    let rogue = Rogue::new();
+    let r = rogue.addr.to_string();
+    let rogue_ssh = json!({ "host": "127.0.0.1", "port": rogue.addr.port(), "username": "ops" });
+    let attempts = [
+        // Redis password to another host, through both commands.
+        ("test_connection", json!({ "url": r, "savedId": id }), "Saved password belongs to a different server"),
+        ("connect_redis", json!({ "id": id, "name": "x", "url": r, "useSavedPassword": true }), "Saved password belongs to a different server"),
+        // Same host, but the TLS / user / SSH hop differ (downgrade or detour).
+        ("test_connection", json!({ "url": "redis.invalid:6379", "savedId": id, "options": { "tls": { "skipVerify": true } } }), "different server"),
+        ("test_connection", json!({ "url": "redis.invalid:6379", "savedId": id, "username": "other" }), "different server"),
+        ("test_connection", json!({ "url": "redis.invalid:6379", "savedId": id, "options": { "ssh": rogue_ssh } }), "different"),
+        // SSH secret to another SSH server (Redis password typed, so only the SSH one is saved).
+        ("test_connection", json!({ "url": "redis.invalid:6379", "password": "typed", "savedId": id, "options": { "ssh": rogue_ssh } }), "different SSH server"),
+        // Sentinel secret to other sentinels.
+        ("test_connection", json!({ "url": r, "password": "typed", "savedId": id, "options": { "sentinel": { "masterName": "m" } } }), "different sentinels"),
+        ("test_connection", json!({ "url": "redis.invalid:6379", "password": "typed", "savedId": id, "options": { "sentinel": { "masterName": "other" } } }), "different sentinels"),
+    ];
+    for (cmd, args, want) in attempts {
+        let shown = args.to_string();
+        let err = ui.call(cmd, args).expect_err(&format!("{} {} must be refused", cmd, shown));
+        assert!(err.contains(want), "{} {}: {}", cmd, shown, err);
+    }
+    // Stored without a target: never released.
+    ui.ok("secret_store", json!({ "id": id, "secret": canary }));
+    assert!(ui.call("test_connection", json!({ "url": r, "savedId": id })).is_err());
+
+    // The webview cannot move a secret by itself: without the native confirmation
+    // (absent here) or when the user declines, nothing changes.
+    ui.ok("secret_store", json!({ "id": id, "secret": canary, "target": real }));
+    let rebind = json!({ "items": [{ "id": id, "target": { "url": r } }] });
+    assert!(ui.call("secret_rebind", rebind.clone()).unwrap_err().contains("re-enter"));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let declining = {
+        let asked = asked.clone();
+        ui_with(move |b| b.manage(redis_manager_lib::RebindConfirmer::new(move |m| { asked.lock().unwrap().push(m); false })))
+    };
+    assert!(declining.call("secret_rebind", rebind.clone()).unwrap_err().contains("kept for the previous server"));
+    assert!(asked.lock().unwrap()[0].contains(&r), "the dialog names the new server");
+    let err = ui.call("test_connection", json!({ "url": r, "savedId": id })).unwrap_err();
+    assert!(err.contains("different server"), "{}", err);
+    // Legacy binding never re-binds a bound secret.
+    assert_eq!(ui.ok("secret_bind_legacy", json!({ "id": id, "target": { "url": r } })), false);
+
+    let (connections, received) = rogue.finish();
+    assert!(!received.contains(&canary), "a stored secret was sent to an arbitrary host: {:?}", received);
+    assert_eq!(connections, 0, "the backend must refuse before connecting anywhere");
+
+    // Confirmed by the user (native dialog): the secret follows the edited connection.
+    let rogue = Rogue::new();
+    let moved = json!({ "items": [{ "id": id, "target": { "url": rogue.addr.to_string() } }] });
+    let approving = ui_with(|b| b.manage(redis_manager_lib::RebindConfirmer::new(|_| true)));
+    assert_eq!(approving.ok("secret_rebind", moved.clone()), true);
+    assert_eq!(approving.ok("secret_rebind", moved), false, "already bound there: no second dialog");
+    let _ = ui.call("test_connection", json!({ "url": rogue.addr.to_string(), "savedId": id }));
+    let (_, received) = rogue.finish();
+    assert!(received.contains(&canary), "a re-bound secret is used for its new server: {:?}", received);
 }
 
-/// OPEN FINDING (not fixed): TLS through an SSH tunnel verifies the certificate
-/// against the local forward address (127.0.0.1), not the Redis host name, so a
-/// properly configured TLS Redis behind a bastion only works with skip-verify.
+/// TLS through an SSH tunnel verifies the certificate against the Redis host
+/// name (not the local forward address).
 /// RM_IT_QA_TLS_VIA_SSH=<redis host:port as seen from the sshd, cert issued for that
 /// host name by RM_IT_TLS_DIR/ca.crt>, with the senior SSH env.
 #[test]
-#[ignore = "open finding: TLS over SSH verifies 127.0.0.1 instead of the Redis host name"]
 fn tls_through_ssh_verifies_the_redis_host_name() {
     let (Some(target), Some(dir), Some(ssh), Some(user), Some(key)) =
         (env("RM_IT_QA_TLS_VIA_SSH"), env("RM_IT_TLS_DIR"), env("RM_IT_SSH"), env("RM_IT_SSH_USER"), env("RM_IT_SSH_KEY"))

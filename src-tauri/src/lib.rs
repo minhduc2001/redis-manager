@@ -3,8 +3,12 @@ mod commands;
 mod secrets;
 mod conn_options;
 mod ssh_tunnel;
+mod secret_binding;
 #[cfg(test)]
 mod test_support;
+
+/// The app installs a native-dialog confirmer; tests install their own.
+pub use secrets::RebindConfirmer;
 
 use redis_client::RedisState;
 use commands::connection::*;
@@ -66,6 +70,8 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             secrets::secret_delete,
             secrets::secret_copy,
             secrets::secret_exists,
+            secrets::secret_bind_legacy,
+            secrets::secret_rebind,
             // Connection layer: DB switcher, SSH host keys
             select_db,
             get_keyspace,
@@ -78,8 +84,24 @@ pub fn run() {
     with_commands(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
+        // Rust-side only (no webview permission): confirms moving a saved password.
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
+            let handle = app.handle().clone();
+            app.manage(secrets::RebindConfirmer::new(move |message| {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+                let mut dialog = handle
+                    .dialog()
+                    .message(message)
+                    .title("Use saved password for a new server?")
+                    .kind(MessageDialogKind::Warning)
+                    .buttons(MessageDialogButtons::OkCancelCustom("Use saved password".into(), "Cancel".into()));
+                if let Some(main) = handle.get_webview_window("main") {
+                    dialog = dialog.parent(&main);
+                }
+                dialog.blocking_show()
+            }));
             if let Ok(dir) = app.path().app_config_dir() {
                 ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));
             }
