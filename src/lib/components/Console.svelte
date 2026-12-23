@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { tauriInvoke, activeConnectionId, savedConnections, connectionTabs } from '$lib/stores/redis';
+  import { tauriInvoke, activeConnectionId, activeReadOnly, savedConnections, connectionTabs } from '$lib/stores/redis';
   import { connColor, colorVar } from '$lib/connColors';
   import Icons from './Icons.svelte';
 
@@ -162,7 +162,10 @@
   {/if}
 
   <div class="input-row" style="--conn: {colorVar(color)}">
-    <span class="conn-label" title={tab?.url}>{connName}</span>
+    <span class="conn-label" title={tab?.url}><span class="conn-name">{connName}</span></span>
+    {#if $activeReadOnly}
+      <span class="badge badge-neutral ro-badge" title="Read-only connection: write commands are refused">read-only</span>
+    {/if}
     <span class="prompt">›</span>
     <input
       bind:this={inputEl}
@@ -261,9 +264,10 @@
     color: var(--text-secondary);
     background: var(--bg-raised);
     overflow: hidden;
-    text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .conn-name { overflow: hidden; text-overflow: ellipsis; }
+  .ro-badge { flex-shrink: 0; color: var(--warning); background: var(--warning-weak); font-family: var(--font-sans); }
   input {
     flex: 1;
     min-width: 0;

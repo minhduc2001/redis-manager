@@ -21,6 +21,9 @@
   const MAX_SIDEBAR = 400;
   const MIN_KEYS = 280;
   const MAX_KEYS = 720;
+  /** The right panel (value / CLI / memory / queues) never gets narrower than this. */
+  const MIN_RIGHT = 420;
+  const HANDLES = 2;
 
   let booting = true;
   let consoleMounted = false;
@@ -29,8 +32,11 @@
   let manager: ConnectionManager;
   let keyBrowser: KeyBrowser;
 
+  // Widths the user chose (persisted); the rendered widths are derived from
+  // them and the window size, so a small window never squeezes the right panel.
   let sidebarWidth = 230;
   let keyBrowserWidth = 360;
+  let layoutWidth = 0;
   let containerEl: HTMLDivElement;
   let dragging: 'sidebar' | 'keys' | null = null;
 
@@ -54,6 +60,23 @@
 
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+  /** Fit sidebar + key browser so the right panel keeps MIN_RIGHT: shrink the key browser first, then the sidebar. */
+  function fitWidths(total: number, side: number, keys: number): [number, number] {
+    let s = clamp(side, MIN_SIDEBAR, MAX_SIDEBAR);
+    let k = clamp(keys, MIN_KEYS, MAX_KEYS);
+    if (total <= 0) return [s, k];
+    const room = total - HANDLES - MIN_RIGHT;
+    let over = s + k - room;
+    if (over > 0) {
+      const dk = Math.min(over, k - MIN_KEYS);
+      k -= dk;
+      over -= dk;
+    }
+    if (over > 0) s -= Math.min(over, s - MIN_SIDEBAR);
+    return [s, k];
+  }
+  $: [sideW, keysW] = fitWidths(layoutWidth, sidebarWidth, keyBrowserWidth);
+
   function startDrag(panel: 'sidebar' | 'keys') {
     dragging = panel;
     document.body.style.cursor = 'col-resize';
@@ -63,8 +86,9 @@
   function onDrag(e: MouseEvent) {
     if (!dragging || !containerEl) return;
     const x = e.clientX - containerEl.getBoundingClientRect().left;
-    if (dragging === 'sidebar') sidebarWidth = clamp(x, MIN_SIDEBAR, MAX_SIDEBAR);
-    else keyBrowserWidth = clamp(x - sidebarWidth, MIN_KEYS, MAX_KEYS);
+    const room = layoutWidth - HANDLES - MIN_RIGHT;
+    if (dragging === 'sidebar') sidebarWidth = clamp(Math.min(x, room - keysW), MIN_SIDEBAR, MAX_SIDEBAR);
+    else keyBrowserWidth = clamp(Math.min(x - sideW, room - sideW), MIN_KEYS, MAX_KEYS);
   }
   function stopDrag() {
     dragging = null;
@@ -120,7 +144,8 @@
       class="layout"
       class:dragging
       bind:this={containerEl}
-      style="grid-template-columns: {sidebarWidth}px 1px {keyBrowserWidth}px 1px minmax(0, 1fr)"
+      bind:clientWidth={layoutWidth}
+      style="grid-template-columns: {sideW}px 1px {keysW}px 1px minmax(0, 1fr)"
     >
       <aside class="pane"><Sidebar onManage={(id) => (managerId = id)} /></aside>
 
@@ -134,17 +159,17 @@
 
       <section class="pane right">
         <div class="tabs" role="tablist">
-          <button class="tab" class:on={$rightPanelTab === 'detail'} on:click={() => rightPanelTab.set('detail')} role="tab" aria-selected={$rightPanelTab === 'detail'}>
-            <Icons name="key" size={12} /> Value
+          <button class="tab" class:on={$rightPanelTab === 'detail'} on:click={() => rightPanelTab.set('detail')} role="tab" aria-selected={$rightPanelTab === 'detail'} title="Value">
+            <Icons name="key" size={12} /> <span class="tab-label">Value</span>
           </button>
-          <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="Ctrl+`">
-            <Icons name="terminal" size={12} /> CLI
+          <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="CLI (Ctrl+`)">
+            <Icons name="terminal" size={12} /> <span class="tab-label">CLI</span>
           </button>
-          <button class="tab" class:on={$rightPanelTab === 'memory'} on:click={() => rightPanelTab.set('memory')} role="tab" aria-selected={$rightPanelTab === 'memory'}>
-            <Icons name="bars" size={12} /> Memory
+          <button class="tab" class:on={$rightPanelTab === 'memory'} on:click={() => rightPanelTab.set('memory')} role="tab" aria-selected={$rightPanelTab === 'memory'} title="Memory analysis">
+            <Icons name="bars" size={12} /> <span class="tab-label">Memory</span>
           </button>
           <button class="tab" class:on={$rightPanelTab === 'queues'} on:click={() => rightPanelTab.set('queues')} role="tab" aria-selected={$rightPanelTab === 'queues'} title="BullMQ queues">
-            <Icons name="queue" size={12} /> Queues
+            <Icons name="queue" size={12} /> <span class="tab-label">Queues</span>
           </button>
         </div>
         <div class="tab-body" class:hidden={$rightPanelTab !== 'detail'}><KeyDetail /></div>
@@ -219,7 +244,7 @@
   }
   .handle:hover, .handle.active { background: var(--accent); }
 
-  .right { display: flex; flex-direction: column; background: var(--bg-app); }
+  .right { display: flex; flex-direction: column; background: var(--bg-app); container-type: inline-size; }
   .tabs {
     display: flex;
     gap: 2px;
@@ -229,8 +254,19 @@
     border-bottom: 1px solid var(--border);
     background: var(--bg-panel);
     flex-shrink: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  /* Narrow panel: icons only (labels stay in the tooltip). */
+  @container (max-width: 380px) {
+    .tab .tab-label { display: none; }
+    .tab { padding: 0 10px; }
   }
   .tab {
+    flex-shrink: 0;
+    white-space: nowrap;
     display: inline-flex;
     align-items: center;
     gap: 6px;
