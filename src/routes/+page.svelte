@@ -7,6 +7,7 @@
   import KeyBrowser from '$lib/components/KeyBrowser.svelte';
   import KeyDetail from '$lib/components/KeyDetail.svelte';
   import Console from '$lib/components/Console.svelte';
+  import MemoryAnalysis from '$lib/components/MemoryAnalysis.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
   import UpdateChecker from '$lib/components/UpdateChecker.svelte';
   import Toaster from '$lib/components/Toaster.svelte';
@@ -22,6 +23,7 @@
 
   let booting = true;
   let consoleMounted = false;
+  let memoryMounted = false;
   let managerId: string | null = null;
   let manager: ConnectionManager;
   let keyBrowser: KeyBrowser;
@@ -32,6 +34,7 @@
   let dragging: 'sidebar' | 'keys' | null = null;
 
   $: if ($rightPanelTab === 'console') consoleMounted = true;
+  $: if ($rightPanelTab === 'memory') memoryMounted = true;
 
   onMount(async () => {
     try {
@@ -134,10 +137,16 @@
           <button class="tab" class:on={$rightPanelTab === 'console'} on:click={() => rightPanelTab.set('console')} role="tab" aria-selected={$rightPanelTab === 'console'} title="Ctrl+`">
             <Icons name="terminal" size={12} /> CLI
           </button>
+          <button class="tab" class:on={$rightPanelTab === 'memory'} on:click={() => rightPanelTab.set('memory')} role="tab" aria-selected={$rightPanelTab === 'memory'}>
+            <Icons name="bars" size={12} /> Memory
+          </button>
         </div>
         <div class="tab-body" class:hidden={$rightPanelTab !== 'detail'}><KeyDetail /></div>
         {#if consoleMounted}
           <div class="tab-body" class:hidden={$rightPanelTab !== 'console'}><Console /></div>
+        {/if}
+        {#if memoryMounted}
+          <div class="tab-body" class:hidden={$rightPanelTab !== 'memory'}><MemoryAnalysis /></div>
         {/if}
       </section>
     </div>

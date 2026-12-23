@@ -5,6 +5,7 @@ mod secrets;
 use redis_client::RedisState;
 use commands::connection::*;
 use commands::keys::*;
+use commands::analysis::{cancel_memory_analysis, get_memory_analysis_result, start_memory_analysis, AnalysisState};
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,6 +19,7 @@ pub fn run() {
             Ok(())
         })
         .manage(RedisState::new())
+        .manage(AnalysisState::default())
         .invoke_handler(tauri::generate_handler![
             connect_redis,
             disconnect_redis,
@@ -49,6 +51,9 @@ pub fn run() {
             get_stream_entries,
             stream_add,
             stream_delete,
+            start_memory_analysis,
+            cancel_memory_analysis,
+            get_memory_analysis_result,
             secrets::secret_store,
             secrets::secret_delete,
             secrets::secret_copy,

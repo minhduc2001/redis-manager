@@ -92,6 +92,79 @@ export interface StreamPage {
   next_before: string | null;
 }
 
+// ─── Memory analysis ────────────────────────────────────────────────────────
+
+export interface MemoryAnalysisOptions {
+  pattern: string;
+  delimiter: string;
+  max_depth: number;
+  top_n: number;
+  gentle: boolean;
+  /** Group numeric / UUID / long-hex segments as `*`. */
+  group_ids: boolean;
+}
+
+export interface MemoryTypeStat {
+  key_type: string;
+  keys: number;
+  bytes: number;
+}
+
+export interface MemoryTreeNode {
+  name: string;
+  prefix: string;
+  /** SCAN pattern for the keys of this node, when one exists. */
+  pattern: string | null;
+  kind: 'prefix' | 'other' | 'keys';
+  keys: number;
+  bytes: number;
+  no_ttl: number;
+  /** Biggest memory first. */
+  types: MemoryTypeStat[];
+  children: MemoryTreeNode[];
+}
+
+export interface MemoryBigKey {
+  key: string;
+  bytes: number;
+  key_type: string;
+  no_ttl: boolean;
+  node: string;
+}
+
+export interface MemoryAnalysisReport {
+  job: number;
+  options: MemoryAnalysisOptions;
+  scanned: number;
+  total: number;
+  analysed: number;
+  vanished: number;
+  bytes: number;
+  elapsed_ms: number;
+  nodes: string[];
+  root: MemoryTreeNode;
+  top_keys: MemoryBigKey[];
+  folded_keys: number;
+  tree_nodes: number;
+  complete: boolean;
+  cancelled: boolean;
+  errors: string[];
+}
+
+export interface MemoryAnalysisProgress {
+  job: number;
+  scanned: number;
+  total: number;
+  bytes: number;
+  vanished: number;
+  elapsed_ms: number;
+  nodes_done: number;
+  nodes_total: number;
+  done: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
 export interface KeyDetail {
   key: string;
   key_type: string;
