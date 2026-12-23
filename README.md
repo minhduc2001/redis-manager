@@ -56,8 +56,8 @@ xattr -cr "/Applications/Redis Manager.app"
 ### Connections
 - **Standalone, Cluster and Sentinel**: enter one host and cluster mode is detected automatically; all masters are scanned.
 - **TLS / SSL** (`rediss://`), custom CA, client certificates (mTLS) for managed cloud Redis.
-- **SSH tunnel** with password or private key, host-key verification (trust on first use).
-- **Redis ACL** username + password, database index selection (DB 0–15) with key counts per DB.
+- **SSH tunnel** with password or private key (ed25519, RSA, ECDSA, passphrase-protected), host-key verification (trust on first use). Works with standalone and Sentinel.
+- **Redis ACL** username + password, default database per connection and a one-click DB switcher with key counts per DB.
 - **Passwords in the OS keychain** (Windows Credential Manager, macOS Keychain, Linux Secret Service), never stored in plain text and never sent back to the UI.
 - **Read-only safe mode** for production: every write is refused by the backend, not just hidden in the UI.
 - Colour tags per environment (prod / staging / dev), many connections open at once, drag to reorder, paste a `redis://` URI to fill the form.
@@ -69,14 +69,14 @@ xattr -cr "/Applications/Redis Manager.app"
 - Keyboard-first: arrow keys, Space, Delete, Enter, F2, Ctrl+K, Ctrl+N.
 
 ### Value editor
-- **String, Hash, List, Set, Sorted Set, Stream** with inline editing, add and delete.
+- **String, Hash, List, Set, Sorted Set, Stream** with inline editing, add and delete. Streams show entries newest first with paging, consumer groups, pending counts and lag.
 - **JSON viewer** with syntax highlighting, format / minify, search with match count.
 - Live TTL countdown, set or remove expiry, rename with overwrite protection (`RENAMENX`).
 - Big values are loaded partially so the app stays responsive; binary data is shown safely escaped.
 
 ### Tools
-- **Memory analyzer**: scan the whole keyspace (cluster included) and see memory by key prefix, the biggest keys and keys without TTL. Gentle mode for production.
-- **BullMQ dashboard**: list queues with job counts per state, inspect jobs (data, options, stack traces, logs), retry failed jobs, promote delayed jobs, pause and resume queues.
+- **Memory analyzer**: scan the whole keyspace (cluster included) and see memory by key prefix, the biggest keys and keys without TTL. IDs in key names are grouped automatically (`user:*:cart`). Around 230,000 keys/s on a single node and 500,000 keys/s on a 3-node cluster in our tests, plus a gentle mode for busy production servers.
+- **BullMQ dashboard**: discover queues automatically, job counts per state with live refresh, inspect jobs (data, options, return value, stack traces, logs), retry failed jobs, promote delayed jobs, remove jobs, pause / resume and clean queues. Actions use BullMQ's own Lua scripts (BullMQ 5); older Bull / BullMQ queues are shown read-only.
 - **Built-in Redis CLI** with history, quoted arguments, timing and confirmation for dangerous commands (`FLUSHALL`, `KEYS`, `CONFIG SET`, …).
 - **Server status bar**: version, role, keys, memory, ops/sec, clients, uptime.
 
@@ -116,6 +116,9 @@ Yes. Enter any node (or the configuration endpoint) and enable TLS if your clust
 
 **Does it work with Valkey, KeyDB or Dragonfly?**
 They speak the Redis protocol, so browsing, editing and the CLI work. Some server-specific features may vary.
+
+**Can I connect to a Redis Cluster through an SSH tunnel?**
+Not yet: SSH tunnels work for standalone Redis and Sentinel. For clusters behind a bastion, use a VPN or a tunnel per node for now.
 
 **Where are my passwords stored?**
 In your operating system's credential store. The connection list itself (names, hosts) is stored locally by the app without secrets.
