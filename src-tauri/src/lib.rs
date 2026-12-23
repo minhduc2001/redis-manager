@@ -5,6 +5,7 @@ mod secrets;
 use redis_client::RedisState;
 use commands::connection::*;
 use commands::keys::*;
+use commands::bullmq::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -45,6 +46,15 @@ pub fn run() {
             delete_zset_member,
             create_key,
             execute_command,
+            bullmq_discover,
+            bullmq_queue_counts,
+            bullmq_list_jobs,
+            bullmq_get_job,
+            bullmq_retry_job,
+            bullmq_promote_job,
+            bullmq_remove_job,
+            bullmq_set_paused,
+            bullmq_clean,
             secrets::secret_store,
             secrets::secret_delete,
             secrets::secret_copy,
