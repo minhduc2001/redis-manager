@@ -31,6 +31,17 @@ fn validate_id(id: &str) -> Result<(), String> {
     }
 }
 
+/// Every keychain call goes through this lock. Windows' credential store is not
+/// safe for concurrent use from one process: parallel CredRead / CredWrite /
+/// CredDelete calls intermittently answer "not found", so a saved password
+/// looked missing (connect failed with NOAUTH) and a deleted one stayed behind.
+static KEYCHAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn locked<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = KEYCHAIN.lock().unwrap_or_else(|p| p.into_inner());
+    f()
+}
+
 fn entry(id: &str) -> Result<Entry, String> {
     validate_id(id)?;
     Entry::new(SERVICE, &format!("connection:{}", id)).map_err(|e| format!("Keychain error: {}", e))
@@ -38,7 +49,8 @@ fn entry(id: &str) -> Result<Entry, String> {
 
 /// Raw keychain value (secret + binding envelope).
 fn read_raw(id: &str) -> Result<Option<String>, String> {
-    match entry(id)?.get_password() {
+    let entry = entry(id)?;
+    match locked(|| entry.get_password()) {
         Ok(p) => Ok(Some(p)),
         Err(Error::NoEntry) => Ok(None),
         Err(e) => Err(format!("Could not read password from the system keychain: {}", e)),
@@ -49,13 +61,13 @@ fn write_raw(id: &str, value: &str) -> Result<(), String> {
     if value.encode_utf16().count() > MAX_STORED_UTF16 {
         return Err("Password is too long".to_string());
     }
-    entry(id)?
-        .set_password(value)
-        .map_err(|e| format!("Could not save password to the system keychain: {}", e))
+    let entry = entry(id)?;
+    locked(|| entry.set_password(value)).map_err(|e| format!("Could not save password to the system keychain: {}", e))
 }
 
 fn delete(id: &str) -> Result<(), String> {
-    match entry(id)?.delete_credential() {
+    let entry = entry(id)?;
+    match locked(|| entry.delete_credential()) {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("Could not remove password from the system keychain: {}", e)),
     }
@@ -196,6 +208,13 @@ pub struct RebindItem {
 #[tauri::command]
 pub async fn secret_rebind<R: tauri::Runtime>(app: tauri::AppHandle<R>, items: Vec<RebindItem>) -> Result<bool, String> {
     use tauri::Manager;
+    // One target per secret: a list naming a secret twice would show two
+    // destinations in the dialog while only the last one is kept.
+    let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err("Each saved secret can be moved to one server only".into());
+    }
     // Secrets whose binding would change.
     let pending = blocking(move || {
         let mut out = Vec::new();

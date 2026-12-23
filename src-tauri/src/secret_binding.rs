@@ -137,15 +137,20 @@ pub fn fingerprint(kind: Kind, t: &SecretTarget) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
-/// Human-readable target, for the native confirmation dialog.
+/// Human-readable target, for the native confirmation dialog. Shows the hosts
+/// as they are actually connected to (not the raw URL, which could read
+/// `redis://prod:6379@evil:6379`), with control characters escaped so a value
+/// cannot add fake lines to the dialog.
 pub fn describe(kind: Kind, t: &SecretTarget) -> String {
     let o = &t.options;
     let via = o.ssh.as_ref().map(|_| format!(" via SSH {}", ssh_hop(o))).unwrap_or_default();
-    match kind {
+    let hosts = hosts(&t.url).unwrap_or_else(|_| t.url.trim().to_string());
+    let text = match kind {
         Kind::Ssh => format!("SSH server {}", ssh_hop(o)),
-        Kind::Sentinel => format!("sentinels {}{}", t.url.trim(), via),
-        Kind::Redis => format!("{}{}", t.url.trim(), via),
-    }
+        Kind::Sentinel => format!("sentinels {}{}", hosts, via),
+        Kind::Redis => format!("{}{}", hosts, via),
+    };
+    text.chars().flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect()
 }
 
 #[cfg(test)]
@@ -203,5 +208,20 @@ mod tests {
         assert_ne!(fp(Kind::Sentinel, &sen("s1:26379", "m")), fp(Kind::Sentinel, &sen("s1:26379", "m2")));
         assert_ne!(fp(Kind::Sentinel, &sen("s1:26379", "m")), fp(Kind::Redis, &sen("s1:26379", "m")));
         assert!(fingerprint(Kind::Sentinel, &base).is_err());
+    }
+
+    #[test]
+    fn dialog_shows_where_the_secret_really_goes() {
+        // The host after the last '@' is the one connected to: the dialog must say so.
+        let d = describe(Kind::Redis, &t("redis://prod.internal:6379@evil.example:6379"));
+        assert_eq!(d, "evil.example:6379");
+        // No fake lines from newlines in a URL or an SSH user name.
+        let d = describe(Kind::Redis, &t("prod.internal:6379\n\n(unchanged)\n@evil.example"));
+        assert!(!d.contains('\n') && d.contains("evil.example:6379"), "{}", d);
+        let ssh = SshOptions { host: "evil.example".into(), port: 22, username: "ops@bastion:22\n\nx".into(), private_key_path: None };
+        let via = SecretTarget { options: ConnectOptions { ssh: Some(ssh), ..Default::default() }, ..t("redis.internal") };
+        let d = describe(Kind::Ssh, &via);
+        assert!(!d.contains('\n') && d.ends_with("@evil.example:22"), "{}", d);
+        assert_eq!(describe(Kind::Sentinel, &t("S1:26379, s2")), "sentinels s1:26379,s2:6379");
     }
 }
