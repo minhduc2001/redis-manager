@@ -170,3 +170,9 @@ fn format_bytes_human(bytes: u64) -> String {
         format!("{} B", bytes)
     }
 }
+
+/// Toggle read-only (safe) mode on an open connection without reconnecting.
+#[tauri::command]
+pub async fn set_read_only(state: State<'_, RedisState>, id: String, read_only: bool) -> Result<(), String> {
+    state.set_read_only(&id, read_only).await
+}

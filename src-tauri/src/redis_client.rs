@@ -71,6 +71,8 @@ pub struct ConnectionEntry {
     pub auth: Auth,
     pub master_nodes: Vec<String>,
     pub seed_hosts: Vec<String>,
+    /// Read-only (safe) mode: every write is refused in the backend, whatever the UI does.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Default)]
@@ -193,6 +195,7 @@ impl RedisState {
             auth,
             master_nodes,
             seed_hosts,
+            read_only: false,
         };
 
         self.connections.lock().await.insert(id.to_string(), entry);
@@ -243,6 +246,33 @@ impl RedisState {
 
     pub async fn get_active_connection(&self) -> Result<RedisConnection, String> {
         Ok(self.get_active_entry().await?.connection)
+    }
+
+    /// The active connection, for a write. Refused when the connection is read-only.
+    /// Every mutating command must go through this (or `ensure_command_allowed`).
+    pub async fn writable_connection(&self) -> Result<RedisConnection, String> {
+        let entry = self.get_active_entry().await?;
+        if entry.read_only {
+            return Err(READ_ONLY_ERROR.to_string());
+        }
+        Ok(entry.connection)
+    }
+
+    /// Guard for raw commands (CLI): refuses write commands on a read-only connection.
+    pub async fn ensure_command_allowed(&self, args: &[Vec<u8>]) -> Result<(), String> {
+        let entry = self.get_active_entry().await?;
+        if entry.read_only && is_write_command(args) {
+            let name = args.first().map(|a| String::from_utf8_lossy(a).to_uppercase()).unwrap_or_default();
+            return Err(format!("{} ({} is a write command)", READ_ONLY_ERROR, name));
+        }
+        Ok(())
+    }
+
+    pub async fn set_read_only(&self, id: &str, read_only: bool) -> Result<(), String> {
+        let mut conns = self.connections.lock().await;
+        let entry = conns.get_mut(id).ok_or_else(|| "Connection not found".to_string())?;
+        entry.read_only = read_only;
+        Ok(())
     }
 
     /// Direct connections to every master (needed for SCAN / DBSIZE / INFO,
@@ -423,9 +453,76 @@ pub async fn test_redis_connection(url: &str, auth: &Auth) -> Result<u64, String
     }
 }
 
+pub const READ_ONLY_ERROR: &str = "Connection is in read-only mode";
+
+/// Whether a raw command (name + args) can modify data or server state.
+/// Conservative: unknown module commands that look like writes are treated as writes.
+pub fn is_write_command(args: &[Vec<u8>]) -> bool {
+    let Some(first) = args.first() else { return false };
+    let name = String::from_utf8_lossy(first).to_uppercase();
+    let sub = args.get(1).map(|a| String::from_utf8_lossy(a).to_uppercase()).unwrap_or_default();
+    let has_arg = |w: &str| args.iter().skip(1).any(|a| a.eq_ignore_ascii_case(w.as_bytes()));
+    match name.as_str() {
+        // Commands with read-only subcommands
+        "CONFIG" => sub != "GET",
+        "CLIENT" => !matches!(sub.as_str(), "LIST" | "INFO" | "GETNAME" | "ID" | "TRACKINGINFO" | "GETREDIR" | "NO-EVICT" | "NO-TOUCH"),
+        "SCRIPT" => sub != "EXISTS",
+        "FUNCTION" => !matches!(sub.as_str(), "LIST" | "DUMP" | "STATS"),
+        "ACL" => !matches!(sub.as_str(), "WHOAMI" | "LIST" | "USERS" | "CAT" | "GETUSER" | "LOG" | "DRYRUN" | "GENPASS"),
+        "CLUSTER" => !matches!(
+            sub.as_str(),
+            "INFO" | "NODES" | "SLOTS" | "SHARDS" | "KEYSLOT" | "COUNTKEYSINSLOT" | "GETKEYSINSLOT" | "MYID" | "MYSHARDID" | "REPLICAS" | "SLAVES" | "LINKS"
+        ),
+        "MEMORY" => sub == "PURGE",
+        "XGROUP" => sub != "HELP",
+        "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER" => has_arg("STORE") || has_arg("STOREDIST"),
+        // Pure writes
+        "SET" | "SETEX" | "PSETEX" | "SETNX" | "GETSET" | "GETDEL" | "GETEX" | "APPEND" | "INCR" | "INCRBY"
+        | "INCRBYFLOAT" | "DECR" | "DECRBY" | "SETRANGE" | "MSET" | "MSETNX" | "DEL" | "UNLINK" | "EXPIRE"
+        | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "RENAME" | "RENAMENX" | "MOVE" | "COPY"
+        | "RESTORE" | "RESTORE-ASKING" | "MIGRATE" | "HSET" | "HSETNX" | "HMSET" | "HDEL" | "HINCRBY"
+        | "HINCRBYFLOAT" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HGETDEL"
+        | "HGETEX" | "HSETEX" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "RPOPLPUSH"
+        | "LMOVE" | "BLMOVE" | "BRPOPLPUSH" | "BLPOP" | "BRPOP" | "LSET" | "LREM" | "LINSERT" | "LTRIM"
+        | "LMPOP" | "BLMPOP" | "SADD" | "SREM" | "SPOP" | "SMOVE" | "SINTERSTORE" | "SUNIONSTORE"
+        | "SDIFFSTORE" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "BZPOPMIN" | "BZPOPMAX"
+        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYRANK" | "ZREMRANGEBYLEX" | "ZUNIONSTORE" | "ZINTERSTORE"
+        | "ZDIFFSTORE" | "ZRANGESTORE" | "ZMPOP" | "BZMPOP" | "XADD" | "XDEL" | "XTRIM" | "XACK" | "XCLAIM"
+        | "XAUTOCLAIM" | "XSETID" | "XREADGROUP" | "PFADD" | "PFMERGE" | "PFDEBUG" | "GEOADD"
+        | "GEOSEARCHSTORE" | "SETBIT" | "BITOP" | "BITFIELD" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "EVAL"
+        | "EVALSHA" | "FCALL" | "SHUTDOWN" | "DEBUG" | "SAVE" | "BGSAVE" | "BGREWRITEAOF" | "REPLICAOF"
+        | "SLAVEOF" | "FAILOVER" | "MULTI" | "EXEC" | "PUBLISH" | "SPUBLISH" | "MODULE" => true,
+        "LATENCY" => sub == "RESET",
+        "SLOWLOG" => sub == "RESET",
+        _ => {
+            // Module commands (JSON.SET, TS.ADD, BF.ADD, FT.DROPINDEX…): guess from the verb.
+            if let Some((_, verb)) = name.split_once('.') {
+                const W: [&str; 14] = [
+                    "SET", "DEL", "ADD", "INCR", "MERGE", "CLEAR", "TOGGLE", "APPEND", "POP", "INSERT", "CREATE",
+                    "DROP", "ALTER", "RESERVE",
+                ];
+                W.iter().any(|w| verb.contains(w))
+            } else {
+                false
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_write_commands() {
+        let c = |s: &str| s.split(' ').map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+        for w in ["SET a b", "del a", "CONFIG SET maxmemory 1", "EVAL x 0", "SORT k STORE d", "JSON.SET k $ 1", "FLUSHALL", "XGROUP CREATE s g $", "SLOWLOG RESET"] {
+            assert!(is_write_command(&c(w)), "{} should be a write", w);
+        }
+        for r in ["GET a", "HGETALL h", "CONFIG GET *", "CLIENT LIST", "SORT k LIMIT 0 10", "JSON.GET k", "INFO", "SCAN 0", "SLOWLOG GET 10", "OBJECT ENCODING k", "XINFO STREAM s", "EVAL_RO x 0", "MEMORY USAGE k"] {
+            assert!(!is_write_command(&c(r)), "{} should be read-only", r);
+        }
+    }
 
     #[test]
     fn builds_urls() {

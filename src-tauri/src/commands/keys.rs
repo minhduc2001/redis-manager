@@ -527,8 +527,9 @@ pub async fn search_keys(
 
 // ─── Mutations ──────────────────────────────────────────────────────────────
 
+/// Run a mutating command (refused on read-only connections).
 async fn exec(state: &State<'_, RedisState>, cmd: &redis::Cmd) -> Result<redis::Value, String> {
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     conn.query::<redis::Value>(cmd).await.map_err(e2s)
 }
 
@@ -570,7 +571,7 @@ pub async fn rename_hash_field(
     new_field: String,
     value: String,
 ) -> Result<(), String> {
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HSET").arg(&key).arg(&new_field).arg(&value).ignore()
@@ -583,7 +584,7 @@ pub async fn delete_keys(state: State<'_, RedisState>, keys: Vec<String>) -> Res
     if keys.is_empty() {
         return Ok(0);
     }
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
     match &conn {
         RedisConnection::Standalone(_) => {
             let mut total = 0u64;
@@ -701,7 +702,7 @@ pub async fn create_key(
     if key.is_empty() {
         return Err("Key name cannot be empty".to_string());
     }
-    let conn = state.get_active_connection().await?;
+    let conn = state.writable_connection().await?;
 
     if int_of(conn.query(redis::cmd("EXISTS").arg(&key)).await.map_err(e2s)?) > 0 {
         return Err(format!("Key '{}' already exists", key));
@@ -761,6 +762,7 @@ pub async fn execute_command(state: State<'_, RedisState>, command: String) -> R
     if parts.is_empty() {
         return Err("Empty command".to_string());
     }
+    state.ensure_command_allowed(&parts).await?;
     let mut cmd = redis::cmd(&String::from_utf8_lossy(&parts[0]).to_uppercase());
     for arg in &parts[1..] {
         cmd.arg(arg.as_slice());

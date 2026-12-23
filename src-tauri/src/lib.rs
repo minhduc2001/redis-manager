@@ -22,6 +22,7 @@ pub fn run() {
             disconnect_redis,
             set_active_connection,
             rename_connection,
+            set_read_only,
             get_connections,
             test_connection,
             get_server_info,
