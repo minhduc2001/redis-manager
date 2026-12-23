@@ -18,6 +18,8 @@ const LS_CONNECTIONS = 'redis-manager-connections';
 const LS_ACTIVE_IDS = 'redis-manager-active-ids';
 const LS_LAST_ACTIVE = 'redis-manager-last-active';
 const LS_LEGACY_ACTIVE_NAMES = 'redis-manager-active-names';
+/** Set once the keychain secrets of older versions are bound to their servers. */
+const LS_SECRETS_BOUND = 'redis-manager-secrets-bound';
 
 const WEB_MODE_MSG =
   "Ứng dụng đang chạy trên trình duyệt (không có Rust backend). Hãy khởi động bằng 'npm run dev:app'.";
@@ -142,6 +144,14 @@ export function connectOptions(conn: SavedConnection) {
   return { db: conn.db ?? 0, readOnly: !!conn.readOnly, tls, ssh, sentinel };
 }
 
+/**
+ * The server a saved secret belongs to (same fields as `connect_redis`): the
+ * backend only uses a stored secret for this exact target.
+ */
+export function secretTarget(conn: SavedConnection) {
+  return { url: conn.url, username: conn.username || null, options: connectOptions(conn) };
+}
+
 export function getSaved(id: string): SavedConnection | undefined {
   return get(savedConnections).find((c) => c.id === id);
 }
@@ -153,19 +163,30 @@ export function getSaved(id: string): SavedConnection | undefined {
 export async function saveConnectionWithSecret(conn: SavedConnection, secret?: string, extra: ExtraSecrets = {}) {
   // `undefined` (not delete) so the merge in saveConnection overwrites any legacy value.
   const next: SavedConnection = { ...conn, password: undefined };
+  const target = secretTarget(next);
   // A not-yet-migrated plain-text password must move to the keychain, not vanish.
   const legacy = getSaved(conn.id)?.password;
   if (secret === undefined && legacy) secret = legacy;
+  // Kept (not re-typed) secrets follow the edited server only if the user
+  // confirms it in a native dialog (no-op when the server did not change).
+  // Done first: a refusal leaves the saved connection untouched.
+  const kept: { id: string; target: ReturnType<typeof secretTarget> }[] = [];
+  if (secret === undefined && next.hasPassword) kept.push({ id: conn.id, target });
+  if (extra.ssh === undefined && next.ssh?.enabled && next.ssh.hasSecret) kept.push({ id: sshSecretId(conn.id), target });
+  if (extra.sentinel === undefined && next.sentinel?.enabled && next.sentinel.hasPassword)
+    kept.push({ id: sentinelSecretId(conn.id), target });
+  if (kept.length) await tauriInvoke<boolean>('secret_rebind', { items: kept });
+
   if (secret !== undefined) {
-    await tauriInvoke('secret_store', { id: conn.id, secret });
+    await tauriInvoke('secret_store', { id: conn.id, secret, target });
     next.hasPassword = secret !== '';
   }
   if (extra.ssh !== undefined && next.ssh) {
-    await tauriInvoke('secret_store', { id: sshSecretId(conn.id), secret: extra.ssh });
+    await tauriInvoke('secret_store', { id: sshSecretId(conn.id), secret: extra.ssh, target });
     next.ssh = { ...next.ssh, hasSecret: extra.ssh !== '' };
   }
   if (extra.sentinel !== undefined && next.sentinel) {
-    await tauriInvoke('secret_store', { id: sentinelSecretId(conn.id), secret: extra.sentinel });
+    await tauriInvoke('secret_store', { id: sentinelSecretId(conn.id), secret: extra.sentinel, target });
     next.sentinel = { ...next.sentinel, hasPassword: extra.sentinel !== '' };
   }
   saveConnection(next);
@@ -251,7 +272,7 @@ export async function migratePasswordsToKeychain() {
   let failed = 0;
   for (const c of legacy) {
     try {
-      if (c.password) await tauriInvoke('secret_store', { id: c.id, secret: c.password });
+      if (c.password) await tauriInvoke('secret_store', { id: c.id, secret: c.password, target: secretTarget(c) });
       const next: SavedConnection = { ...c, hasPassword: !!c.password };
       delete next.password;
       savedConnections.update((list) => list.map((x) => (x.id === c.id ? next : x)));
@@ -261,6 +282,28 @@ export async function migratePasswordsToKeychain() {
   }
   persistSaved(get(savedConnections));
   if (failed) notifyError(`${failed} password(s) could not be moved to the system keychain and are still stored locally.`);
+}
+
+/**
+ * One-time upgrade: keychain secrets saved by versions without server binding
+ * are bound to the connection they were saved with (the backend never re-binds
+ * a secret that is already bound). Until then the backend refuses to use them.
+ */
+export async function bindLegacySecrets() {
+  if (!isTauriEnvironment() || localStorage.getItem(LS_SECRETS_BOUND)) return;
+  let ok = true;
+  for (const c of get(savedConnections)) {
+    const target = secretTarget(c);
+    const ids = [
+      c.hasPassword ? c.id : null,
+      c.ssh?.enabled && c.ssh.hasSecret ? sshSecretId(c.id) : null,
+      c.sentinel?.enabled && c.sentinel.hasPassword ? sentinelSecretId(c.id) : null,
+    ].filter(Boolean) as string[];
+    for (const id of ids) {
+      await tauriInvoke('secret_bind_legacy', { id, target }).catch(() => (ok = false));
+    }
+  }
+  if (ok) localStorage.setItem(LS_SECRETS_BOUND, '1');
 }
 
 export function moveConnection(id: string, toIndex: number) {
@@ -405,6 +448,7 @@ export async function selectDb(db: number) {
 export async function autoReconnectLast(): Promise<void> {
   if (!isTauriEnvironment()) return;
   await migratePasswordsToKeychain();
+  await bindLegacySecrets();
   const saved = get(savedConnections);
   let ids: string[] = [];
   try {

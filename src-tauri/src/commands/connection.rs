@@ -1,5 +1,6 @@
 use crate::conn_options::ConnectOptions;
 use crate::redis_client::{parse_keyspace, test_redis_connection, Auth, ExtraSecrets, RedisConnection, RedisState};
+use crate::secret_binding::SecretTarget;
 use crate::{secrets, ssh_tunnel};
 use serde::Serialize;
 use tauri::State;
@@ -46,24 +47,38 @@ fn sentinel_secret_id(id: &str) -> String {
     format!("{}__sentinel", id)
 }
 
-/// Secrets for SSH / Sentinel: the value typed in the form wins, otherwise the
-/// keychain entry of `saved_id` (only read when the option is actually used).
-async fn extra_secrets(
-    opts: &ConnectOptions,
+struct SavedSecrets {
+    password: Option<String>,
+    extra: ExtraSecrets,
+}
+
+/// Secrets for Redis / SSH / Sentinel: a value typed in the form wins; otherwise
+/// the keychain entry of `saved_id`, read only when the option is actually used
+/// and only if it was saved for this very target (see `secret_binding`).
+async fn saved_secrets(
+    target: &SecretTarget,
     saved_id: Option<&str>,
-    ssh_secret: Option<String>,
-    sentinel_secret: Option<String>,
-) -> Result<ExtraSecrets, String> {
-    let pick = |typed: Option<String>, used: bool, key: Option<String>| async move {
-        match (typed.filter(|s| !s.is_empty()), used, key) {
-            (Some(s), true, _) => Ok(Some(s)),
-            (None, true, Some(k)) => secrets::read_async(k).await,
-            _ => Ok(None),
+    use_saved_password: bool,
+    typed: [Option<String>; 3],
+) -> Result<SavedSecrets, String> {
+    let [password, ssh, sentinel] = typed.map(|t| t.filter(|s| !s.is_empty()));
+    let pick = |typed: Option<String>, used: bool, key: Option<String>| {
+        let target = target.clone();
+        async move {
+            match (typed, used, key) {
+                (Some(s), true, _) => Ok(Some(s)),
+                (None, true, Some(k)) => secrets::read_for_async(k, target).await,
+                _ => Ok::<_, String>(None),
+            }
         }
     };
-    Ok(ExtraSecrets {
-        ssh: pick(ssh_secret, opts.ssh.is_some(), saved_id.map(ssh_secret_id)).await?,
-        sentinel: pick(sentinel_secret, opts.sentinel.is_some(), saved_id.map(sentinel_secret_id)).await?,
+    let o = &target.options;
+    Ok(SavedSecrets {
+        password: pick(password, use_saved_password, saved_id.map(String::from)).await?,
+        extra: ExtraSecrets {
+            ssh: pick(ssh, o.ssh.is_some(), saved_id.map(ssh_secret_id)).await?,
+            sentinel: pick(sentinel, o.sentinel.is_some(), saved_id.map(sentinel_secret_id)).await?,
+        },
     })
 }
 
@@ -78,16 +93,13 @@ pub async fn connect_redis(
     use_saved_password: Option<bool>,
     options: Option<ConnectOptions>,
 ) -> Result<ConnectionInfo, String> {
-    // The UI never holds stored passwords: read it here from the OS keychain.
-    let password = match password {
-        Some(p) => Some(p),
-        None if use_saved_password.unwrap_or(false) => secrets::read_async(id.clone()).await?,
-        None => None,
-    };
+    // The UI never holds stored passwords: the backend reads them from the OS
+    // keychain, and only for the server they were saved for.
     let options = options.unwrap_or_default();
-    let extra = extra_secrets(&options, Some(&id), None, None).await?;
+    let target = SecretTarget { url: url.clone(), username: username.clone(), options: options.clone() };
+    let saved = saved_secrets(&target, Some(&id), password.is_none() && use_saved_password.unwrap_or(false), [password, None, None]).await?;
     let mode = state
-        .connect_with_options(&id, &name, &url, Auth::new(username, password), options, extra)
+        .connect_with_options(&id, &name, &url, Auth::new(username, saved.password), options, saved.extra)
         .await?;
     Ok(ConnectionInfo { id, name, mode, url })
 }
@@ -143,14 +155,11 @@ pub async fn test_connection(
     sentinel_secret: Option<String>,
     use_saved_password: Option<bool>,
 ) -> Result<u64, String> {
-    let password = match (password, &saved_id) {
-        (Some(p), _) => Some(p),
-        (None, Some(id)) if use_saved_password.unwrap_or(true) => secrets::read_async(id.clone()).await?,
-        _ => None,
-    };
     let options = options.unwrap_or_default();
-    let extra = extra_secrets(&options, saved_id.as_deref(), ssh_secret, sentinel_secret).await?;
-    test_redis_connection(&url, Auth::new(username, password), options, extra).await
+    let target = SecretTarget { url: url.clone(), username: username.clone(), options: options.clone() };
+    let use_saved = password.is_none() && use_saved_password.unwrap_or(true);
+    let saved = saved_secrets(&target, saved_id.as_deref(), use_saved, [password, ssh_secret, sentinel_secret]).await?;
+    test_redis_connection(&url, Auth::new(username, saved.password), options, saved.extra).await
 }
 
 fn info_field<'a>(info: &'a str, field: &str) -> Option<&'a str> {

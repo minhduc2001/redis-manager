@@ -87,9 +87,15 @@
   let formError = '';
   /** Set by the first save / test / connect: only then are invalid sections flagged. */
   let attempted = false;
+  /** Save / connect in progress: a second click must not start another one. */
   let busy = false;
+  let saving = false;
+  /** Bumped on every test and on switching connection: drops stale test results. */
+  let testSeq = 0;
   let confirmDelete = false;
   let pendingSelect: string | null = null;
+  /** Connect this one after the user agreed to discard the current edits. */
+  let pendingConnect: SavedConnection | null = null;
   let nameInput: HTMLInputElement;
   let hostInput: HTMLInputElement;
 
@@ -121,6 +127,21 @@
   $: hasStoredPw = !!(savedEntry?.hasPassword || savedEntry?.password) && !pwCleared;
   $: hasStoredSsh = !!savedEntry?.ssh?.hasSecret && !sshSecretCleared;
   $: hasStoredSentinelPw = !!savedEntry?.sentinel?.hasPassword && !sentinelPwCleared;
+  /** Server identity a saved secret is bound to (the backend's binding, roughly). */
+  const serverKey = (c: SavedConnection) =>
+    JSON.stringify([
+      c.url.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean).sort(),
+      c.username || '',
+      c.tls?.enabled || /^rediss:\/\//i.test(c.url.trim()) ? (c.tls?.skipVerify ? 'insecure' : 'tls') : '',
+      c.ssh?.enabled ? [c.ssh.host.trim().toLowerCase(), c.ssh.port || 22, c.ssh.username.trim()] : '',
+      c.sentinel?.enabled ? [c.sentinel.masterName.trim(), c.sentinel.username || ''] : '',
+    ]);
+  /** Saved secrets that are kept (not re-typed) while the server they belong to changes. */
+  $: movesSecrets =
+    track(formState) &&
+    !!savedEntry &&
+    serverKey(formConn()) !== serverKey(savedEntry) &&
+    ((hasStoredPw && !password) || (sshEnabled && hasStoredSsh && !sshSecret) || (isSentinel && hasStoredSentinelPw && !sentinelPw));
   $: isConnecting = !isNew && $connectingIds.has(selectedId);
   $: hosts = url.split(',').map((s) => s.trim()).filter(Boolean);
   $: isSentinel = connType === 'sentinel';
@@ -193,6 +214,7 @@
     selectedId = id;
     formError = '';
     attempted = false;
+    testSeq++;
     testState = { kind: 'idle' };
     showPassword = false;
     section = 'general';
@@ -338,8 +360,22 @@
     return true;
   }
 
+  /** Save button / Ctrl+S: not while a save or connect is running. */
+  function onSave() {
+    if (!busy && !saving) save();
+  }
+
   async function save(silent = false): Promise<SavedConnection | null> {
-    if (!validate()) return null;
+    if (saving || !validate()) return null;
+    saving = true;
+    try {
+      return await saveForm(silent);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function saveForm(silent: boolean): Promise<SavedConnection | null> {
     const conn = formConn();
     if (isNew) conn.id = generateId();
     const secret = password !== '' ? password : pwCleared ? '' : undefined;
@@ -371,43 +407,63 @@
     return getSaved(conn.id) ?? conn;
   }
 
+  /** Shows a connect error on the form it belongs to (a toast if the user moved on). */
+  function connectError(id: string, e: unknown) {
+    if (selectedId === id) formError = errorText(e);
+    else notifyError(e);
+  }
+
   async function primary() {
-    if (busy) return;
-    const reconnect = needsReconnect;
-    const wasOpen = isOpen;
-    const conn = await save(true);
-    if (!conn) return;
+    if (busy || saving) return;
     busy = true;
     formError = '';
     try {
-      if (wasOpen && reconnect) {
-        await reconnectSaved(conn);
-        notifySuccess(`Reconnected “${conn.name}”`);
-      } else {
-        await connectSaved(conn);
+      const reconnect = needsReconnect;
+      const wasOpen = isOpen;
+      const conn = await save(true);
+      if (!conn) return;
+      try {
+        if (wasOpen && reconnect) {
+          await reconnectSaved(conn);
+          notifySuccess(`Reconnected “${conn.name}”`);
+        } else {
+          await connectSaved(conn);
+        }
+        onConnected();
+      } catch (e) {
+        connectError(conn.id, e);
       }
-      onConnected();
-    } catch (e) {
-      formError = errorText(e);
     } finally {
       busy = false;
     }
   }
 
   async function connectFromList(c: SavedConnection) {
+    if (busy || saving) return;
     if (dirty && c.id === selectedId) return primary();
+    // Connecting leaves (or reloads) the form: never drop edits silently.
+    if (dirty) {
+      pendingConnect = c;
+      pendingSelect = c.id;
+      return;
+    }
+    busy = true;
     try {
       await connectSaved(c);
       onConnected();
     } catch (e) {
-      if (c.id !== selectedId) await load(c.id);
-      formError = errorText(e);
+      if (c.id !== selectedId && !dirty) await load(c.id);
+      connectError(c.id, e);
+    } finally {
+      busy = false;
     }
   }
 
   async function runTest() {
     if (!validate()) return;
+    const seq = ++testSeq;
     testState = { kind: 'testing' };
+    let result: typeof testState;
     try {
       const ms = await testConnection(
         formConn(),
@@ -415,10 +471,12 @@
         isNew ? undefined : selectedId,
         hasStoredPw
       );
-      testState = { kind: 'ok', text: `Connected · ${ms} ms` };
+      result = { kind: 'ok', text: `Connected · ${ms} ms` };
     } catch (e) {
-      testState = { kind: 'fail', text: errorText(e) };
+      result = { kind: 'fail', text: errorText(e) };
     }
+    // Another connection was opened (or another test started) meanwhile.
+    if (seq === testSeq) testState = result;
   }
 
   $: hostKeyChanged = [testState.text ?? '', formError].some((t) => t.includes('host key for'));
@@ -459,7 +517,7 @@
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (dirty) save();
+      if (dirty) onSave();
     } else if (mod && e.key === 'Enter') {
       e.preventDefault();
       primary();
@@ -731,11 +789,6 @@
               <Icons name="alert" size={14} />
               <span>Insecure: any certificate is accepted, so the connection can be intercepted. Use only for testing.</span>
             </div>
-          {:else if tlsEnabled && sshEnabled}
-            <div class="notice info">
-              <Icons name="info" size={14} />
-              <span>Through an SSH tunnel the certificate is checked against <code>127.0.0.1</code>. Use a certificate valid for it, or skip verification.</span>
-            </div>
           {/if}
         </fieldset>
       {:else if section === 'ssh'}
@@ -892,6 +945,13 @@
       {#if formError}
         <div class="notice err"><Icons name="alert" size={14} /><span class="selectable">{formError}</span></div>
       {/if}
+      {#if movesSecrets}
+        <div class="notice info">
+          <Icons name="key" size={14} />
+          <span>The server changed. A saved password is only sent to the server it was saved for: when you save, a system
+            dialog asks you to confirm that it may be used for the new one. Or type it again.</span>
+        </div>
+      {/if}
       {#if hostKeyChanged}
         <div class="notice warn">
           <Icons name="alert" size={14} />
@@ -920,11 +980,11 @@
             Test
           {/if}
         </button>
-        <button class="btn" on:click={() => save()} disabled={!dirty || !url.trim()} title="Save (Ctrl+S)">Save</button>
+        <button class="btn" on:click={onSave} disabled={busy || saving || !dirty || !url.trim()} title="Save (Ctrl+S)">Save</button>
         <button
           class="btn btn-primary"
           on:click={primary}
-          disabled={busy || isConnecting || !url.trim() || (isActive && !dirty)}
+          disabled={busy || saving || isConnecting || !url.trim() || (isActive && !dirty)}
           title="Ctrl+Enter"
         >
           {#if busy || isConnecting}
@@ -950,13 +1010,21 @@
     title="Discard changes?"
     confirmLabel="Discard"
     danger
-    onConfirm={() => {
+    onConfirm={async () => {
       const id = pendingSelect;
+      const then = pendingConnect;
       pendingSelect = null;
+      pendingConnect = null;
       if (id === CLOSE) onClose();
-      else if (id) load(id);
+      else if (id) {
+        await load(id);
+        if (then) connectFromList(then);
+      }
     }}
-    onCancel={() => (pendingSelect = null)}
+    onCancel={() => {
+      pendingSelect = null;
+      pendingConnect = null;
+    }}
   >
     You have unsaved changes to <strong>{name || 'this connection'}</strong>.
   </ConfirmDialog>

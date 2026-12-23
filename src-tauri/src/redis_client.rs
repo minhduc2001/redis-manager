@@ -223,15 +223,108 @@ async fn open_multiplexed(host: &str, link: &Link) -> Result<MultiplexedConnecti
         }
         None => None,
     };
-    let client = make_client(node_info(host, link, via, link.db)?, link)?;
     let shown = match &link.tunnel {
         Some(t) => format!("{} (via SSH {})", clean_host_port(host), t.label),
         None => clean_host_port(host),
     };
-    client
-        .get_multiplexed_async_connection_with_config(&conn_config())
+    let con = match (via, &link.tls) {
+        // Verified TLS through a tunnel: redis-rs would check the certificate
+        // against the local forward (127.0.0.1), so do the handshake ourselves
+        // with the real Redis host name.
+        (Some(local), Some(tls)) if !tls.insecure => {
+            let (server, _) = split_host_port(host)?;
+            tls_over_forward(local, &server, tls, link).await
+        }
+        _ => {
+            let client = make_client(node_info(host, link, via, link.db)?, link)?;
+            client.get_multiplexed_async_connection_with_config(&conn_config()).await.map_err(|e| e.to_string())
+        }
+    }
+    .map_err(|e| {
+        if needs_auth(&e) { auth_error(&shown, &link.auth, &e) } else { format!("Failed to connect to {}: {}", shown, e) }
+    })?;
+    // A server that needs a password accepts the socket and answers NOAUTH to
+    // everything: fail here, with a clear message, rather than on every request.
+    let mut probe = con.clone();
+    if let Err(e) = redis::cmd("PING").query_async::<redis::Value>(&mut probe).await {
+        return Err(auth_error(&shown, &link.auth, &e.to_string()));
+    }
+    Ok(con)
+}
+
+/// The server wants a password (NOAUTH on a command, or on the SELECT redis-rs sends while connecting).
+fn needs_auth(err: &str) -> bool {
+    err.contains("NOAUTH") || err.contains("Authentication required")
+}
+
+fn auth_error(shown: &str, auth: &Auth, err: &str) -> String {
+    if needs_auth(err) {
+        let hint = if auth.password.is_some() { "check the username" } else { "enter the password" };
+        format!("{} requires authentication (NOAUTH): {}", shown, hint)
+    } else {
+        format!("{} did not answer PING: {}", shown, err)
+    }
+}
+
+/// rustls client config from our TLS material (system roots unless a CA file is set).
+fn rustls_config(tls: &TlsMaterial) -> Result<rustls::ClientConfig, String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    match tls.certs.as_ref().and_then(|c| c.root_cert.as_ref()) {
+        Some(pem) => {
+            for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+                let cert = cert.map_err(|e| format!("Invalid CA certificate: {}", e))?;
+                roots.add(cert).map_err(|e| format!("Invalid CA certificate: {}", e))?;
+            }
+        }
+        None => {
+            for cert in rustls_native_certs::load_native_certs().map_err(|e| format!("Cannot load system certificates: {}", e))? {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots);
+    match tls.certs.as_ref().and_then(|c| c.client_tls.as_ref()) {
+        Some(client) => {
+            let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut client.client_cert.as_slice())
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("Invalid client certificate: {}", e))?;
+            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut client.client_key.as_slice())
+                .map_err(|e| format!("Invalid client key: {}", e))?
+                .ok_or_else(|| "No private key in the client key file".to_string())?;
+            builder.with_client_auth_cert(chain, key).map_err(|e| format!("Invalid client certificate / key: {}", e))
+        }
+        None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+/// TLS handshake over the SSH local forward, verified against `server_name`,
+/// then the usual redis-rs setup (AUTH, SELECT) on that stream.
+async fn tls_over_forward(local: SocketAddr, server_name: &str, tls: &TlsMaterial, link: &Link) -> Result<MultiplexedConnection, String> {
+    let config = std::sync::Arc::new(rustls_config(tls)?);
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|_| format!("'{}' is not a valid TLS server name", server_name))?;
+    let info = node_info(server_name, link, None, link.db)?.redis;
+    let handshake = async move {
+        let tcp = tokio::net::TcpStream::connect(local).await.map_err(|e| e.to_string())?;
+        let _ = tcp.set_nodelay(true);
+        let stream = tokio_rustls::TlsConnector::from(config)
+            .connect(name, tcp)
+            .await
+            .map_err(|e| format!("TLS handshake failed: {}", e))?;
+        let (con, driver) = MultiplexedConnection::new_with_response_timeout(&info, stream, Some(RESPONSE_TIMEOUT))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(driver);
+        Ok::<_, String>(con)
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, handshake)
         .await
-        .map_err(|e| format!("Failed to connect to {}: {}", shown, e))
+        .map_err(|_| "timed out".to_string())?
 }
 
 async fn open_cluster(urls: &[&str], link: &Link, retries: u32) -> Result<ClusterConnection, String> {
@@ -252,10 +345,14 @@ async fn open_cluster(urls: &[&str], link: &Link, retries: u32) -> Result<Cluste
         }
     }
     let client = builder.build().map_err(|e| format!("Failed to build cluster client: {}", e))?;
-    client
+    let mut con = client
         .get_async_connection()
         .await
-        .map_err(|e| format!("Failed to connect to cluster: {}", e))
+        .map_err(|e| format!("Failed to connect to cluster: {}", e))?;
+    if let Err(e) = redis::cmd("PING").query_async::<redis::Value>(&mut con).await {
+        return Err(auth_error(&format!("Cluster {}", clean_host_port(urls[0])), &link.auth, &e.to_string()));
+    }
+    Ok(con)
 }
 
 async fn is_cluster_node(con: &MultiplexedConnection) -> bool {
@@ -267,7 +364,7 @@ async fn is_cluster_node(con: &MultiplexedConnection) -> bool {
         .unwrap_or(false)
 }
 
-fn split_urls(url: &str) -> Vec<&str> {
+pub(crate) fn split_urls(url: &str) -> Vec<&str> {
     url.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
 }
 
@@ -386,6 +483,8 @@ pub async fn open_connection(url: &str, auth: Auth, opts: ConnectOptions, secret
             }
             Err(cluster_err) => match open_multiplexed(urls[0], &link).await {
                 Ok(con) => Ok(standalone(con, urls[0].to_string(), "standalone", link, opts)),
+                // The server answered but wants a password: that is the real problem.
+                Err(e) if e.contains("NOAUTH") => Err(e),
                 Err(_) => Err(format!("{} (standalone fallback also failed)", cluster_err)),
             },
         }
@@ -1050,6 +1149,45 @@ mod tests {
         assert!(crate::ssh_tunnel::forget_host_key(&known, &id).unwrap());
         assert!(open_connection(&target, Auth::default(), ssh_opts(None), secrets(&pw)).await.is_ok());
 
+        // TLS behind the tunnel: the certificate is checked against the Redis host
+        // name (not the 127.0.0.1 forward), with mutual TLS too; another name of
+        // the same server (not in its certificate) is refused unless skip-verify.
+        if let (Some(tls_target), Some(dir)) = (it_env("RM_IT_QA_TLS_VIA_SSH"), it_env("RM_IT_TLS_DIR")) {
+            use crate::conn_options::TlsOptions;
+            let tls = |skip: bool, client: bool| {
+                let mut o = ssh_opts(None);
+                o.tls = Some(TlsOptions {
+                    skip_verify: skip,
+                    ca_file: Some(format!("{}/ca.crt", dir)),
+                    cert_file: client.then(|| format!("{}/client.crt", dir)),
+                    key_file: client.then(|| format!("{}/client.key", dir)),
+                });
+                o
+            };
+            let o = open_connection(&tls_target, Auth::default(), tls(false, false), secrets(&pw)).await.unwrap();
+            assert_eq!(ping(&o).await, "PONG");
+            assert_eq!(o.connection.query::<String>(&redis::cmd("SELECT").arg(0)).await.unwrap(), "OK");
+            // DB selection happens inside our own TLS stream setup.
+            let mut db3 = tls(false, false);
+            db3.db = 3;
+            let o = open_connection(&tls_target, Auth::default(), db3, secrets(&pw)).await.unwrap();
+            let info: String = o.connection.query(&redis::cmd("CLIENT").arg("INFO")).await.unwrap();
+            assert!(info.contains("db=3"), "{}", info);
+            let wrong = tls_target.replace("rm-senior-ssh-tls", "rm-senior-wrong-tls");
+            let err = open_connection(&wrong, Auth::default(), tls(false, false), secrets(&pw)).await.err().unwrap();
+            assert!(err.contains("TLS handshake failed") && err.contains("rm-senior-wrong-tls"), "{}", err);
+            assert!(open_connection(&wrong, Auth::default(), tls(true, false), secrets(&pw)).await.is_ok());
+            // Without our CA the system roots do not trust the test CA.
+            let mut no_ca = tls(false, false);
+            no_ca.tls.as_mut().unwrap().ca_file = None;
+            assert!(open_connection(&tls_target, Auth::default(), no_ca, secrets(&pw)).await.is_err());
+            if let Some(mtls_target) = it_env("RM_IT_SSH_MTLS_TARGET") {
+                assert!(open_connection(&mtls_target, Auth::default(), tls(false, false), secrets(&pw)).await.is_err(), "client cert required");
+                let o = open_connection(&mtls_target, Auth::default(), tls(false, true), secrets(&pw)).await.unwrap();
+                assert_eq!(ping(&o).await, "PONG");
+            }
+        }
+
         // Through the state: the entry keeps the tunnel; select_db reuses it.
         let st = RedisState::new();
         st.connect_with_options("s", "s", &target, Auth::default(), ssh_opts(None), secrets(&pw)).await.unwrap();
@@ -1084,6 +1222,18 @@ mod tests {
         if it_env("RM_IT_SENTINEL_PASSWORD").is_some() {
             let err = open_connection(&sentinels, auth(), opts(&master), ExtraSecrets::default()).await.err().unwrap();
             assert!(err.to_uppercase().contains("AUTH"), "{}", err);
+        }
+        // Master password missing: connect / test fail at once with a clear message
+        // (the socket opens fine; without the PING every later request said NOAUTH).
+        if it_env("RM_IT_SENTINEL_MASTER_PASSWORD").is_some() {
+            let err = open_connection(&sentinels, Auth::default(), opts(&master), secrets()).await.err().unwrap();
+            assert!(err.contains("requires authentication (NOAUTH): enter the password"), "{}", err);
+            // The master itself (as announced by the senior env's sentinel).
+            let direct = "127.0.0.1:6411";
+            let err = test_redis_connection(direct, Auth::default(), ConnectOptions::default(), ExtraSecrets::default()).await.err().unwrap();
+            assert!(err.contains("NOAUTH"), "{}", err);
+            let err = open_connection(direct, Auth::new(None, Some("wrong".into())), ConnectOptions::default(), ExtraSecrets::default()).await.err().unwrap();
+            assert!(err.contains("WRONGPASS") || err.to_lowercase().contains("auth"), "{}", err);
         }
         // A first sentinel that is down is skipped.
         let with_dead = format!("127.0.0.1:1,{}", sentinels);
