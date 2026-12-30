@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.1
+
+### Sửa lỗi
+- Nút **Export** (và các nút khác) ở thanh công cụ panel Value bị che khi cửa sổ/panel hẹp. Giờ các nút tự xuống dòng thay vì bị cắt.
+
 ## v0.4.0
 
 ### Tính năng mới
