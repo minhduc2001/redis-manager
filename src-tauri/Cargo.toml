@@ -35,6 +35,7 @@ rustls-pemfile = "2"
 sha2 = "0.10"
 # Native (not webview) confirmation before a saved secret is moved to another server.
 tauri-plugin-dialog = "2"
+rust_xlsxwriter = { version = "0.107.0", features = ["constant_memory"] }
 
 [dev-dependencies]
 # Mock runtime: the QA tests invoke the real command handler through IPC.

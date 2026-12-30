@@ -9,6 +9,8 @@ mod test_support;
 
 /// The app installs a native-dialog confirmer; tests install their own.
 pub use secrets::RebindConfirmer;
+/// The app installs a native save dialog; tests install a fixed path.
+pub use commands::export::{ExportFormat, SavePathPicker, SaveRequest};
 
 use redis_client::RedisState;
 use commands::connection::*;
@@ -16,6 +18,7 @@ use commands::keys::*;
 use commands::bullmq::*;
 use commands::analysis::{cancel_memory_analysis, get_memory_analysis_result, start_memory_analysis, AnalysisState};
 use commands::streams::{get_stream_entries, stream_add, stream_delete};
+use commands::export::{cancel_export, export_key, reveal_last_export, ExportState};
 
 /// Managed state and the command handler: every command the webview can invoke.
 /// Public so the IPC tests (`tests/qa_ipc.rs`) drive exactly the same handler.
@@ -23,6 +26,7 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder
         .manage(RedisState::new())
         .manage(AnalysisState::default())
+        .manage(ExportState::default())
         .invoke_handler(tauri::generate_handler![
             connect_redis,
             disconnect_redis,
@@ -76,6 +80,10 @@ pub fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
             select_db,
             get_keyspace,
             ssh_forget_host_key,
+            // Export a key to CSV / Excel (native save dialog)
+            export_key,
+            cancel_export,
+            reveal_last_export,
         ])
 }
 
@@ -101,6 +109,20 @@ pub fn run() {
                     dialog = dialog.parent(&main);
                 }
                 dialog.blocking_show()
+            }));
+            let save_handle = app.handle().clone();
+            app.manage(commands::export::SavePathPicker::new(move |req| {
+                use commands::export::ExportFormat;
+                use tauri_plugin_dialog::DialogExt;
+                let mut dialog = save_handle.dialog().file().set_title("Export key").set_file_name(&req.default_name);
+                dialog = match req.format {
+                    ExportFormat::Csv => dialog.add_filter("CSV (comma separated)", &["csv"]),
+                    ExportFormat::Xlsx => dialog.add_filter("Excel workbook", &["xlsx"]),
+                };
+                if let Some(main) = save_handle.get_webview_window("main") {
+                    dialog = dialog.set_parent(&main);
+                }
+                dialog.blocking_save_file().and_then(|p| p.into_path().ok())
             }));
             if let Ok(dir) = app.path().app_config_dir() {
                 ssh_tunnel::set_known_hosts_path(dir.join("ssh_known_hosts.json"));

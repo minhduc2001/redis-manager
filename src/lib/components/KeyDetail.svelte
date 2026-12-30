@@ -26,6 +26,8 @@
   import Icons from './Icons.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import StreamView from './StreamView.svelte';
+  import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
+  import { exporting, exportKey, cancelExport, exportLayout, canExport } from '$lib/stores/export';
 
   const MAX_HIGHLIGHT = 300_000;
   const PAGE = 200;
@@ -321,6 +323,24 @@
     return JSON.stringify(d.value.data, null, 2);
   }
 
+  // ─── export ───────────────────────────────────────────
+  let exportMenu: { x: number; y: number; items: MenuItem[] } | null = null;
+  function openExportMenu(e: MouseEvent) {
+    if (!d) return;
+    const key = d.key;
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    exportMenu = {
+      x: r.left,
+      y: r.bottom + 4,
+      items: [
+        { label: 'Excel (.xlsx)', icon: 'download', action: () => exportKey(key, 'xlsx') },
+        { label: 'CSV (.csv)', icon: 'download', action: () => exportKey(key, 'csv') },
+        { separator: true },
+        { label: `Columns: ${exportLayout(d.key_type)}`, icon: 'bars', disabled: true },
+      ],
+    };
+  }
+
   function onKey(e: KeyboardEvent) {
     if (!d) return;
     const mod = e.ctrlKey || e.metaKey;
@@ -491,6 +511,21 @@
           <button class="btn btn-sm w" on:click={openAdd}>
             <Icons name="plus" size={12} />
             {d.value.type === 'Hash' ? 'Add field' : d.value.type === 'List' ? 'Push' : d.value.type === 'Stream' ? 'Add entry' : 'Add member'}
+          </button>
+        {/if}
+        {#if $exporting}
+          <button class="btn btn-sm exporting" on:click={cancelExport} title="Exporting {$exporting.key} — click to cancel">
+            <span class="animate-spin"><Icons name="refresh" size={12} /></span>
+            {#if $exporting.rows}
+              {$exporting.rows.toLocaleString()}{#if $exporting.total > $exporting.rows} / {$exporting.total.toLocaleString()}{/if}
+            {:else}
+              Exporting…
+            {/if}
+            <Icons name="close" size={11} />
+          </button>
+        {:else if canExport(d.key_type)}
+          <button class="btn btn-sm" on:click={openExportMenu} title="Export the whole key to Excel or CSV">
+            <Icons name="download" size={12} /> Export
           </button>
         {/if}
       </div>
@@ -672,6 +707,10 @@
   {/if}
 </div>
 
+{#if exportMenu}
+  <ContextMenu x={exportMenu.x} y={exportMenu.y} items={exportMenu.items} onClose={() => (exportMenu = null)} />
+{/if}
+
 {#if showDeleteKey && d}
   {@const key = d.key}
   <ConfirmDialog
@@ -783,6 +822,7 @@
     flex-shrink: 0;
   }
   .spacer { flex: 1; }
+  .exporting { font-variant-numeric: tabular-nums; }
   .filter {
     display: flex;
     align-items: center;

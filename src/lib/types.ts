@@ -240,3 +240,26 @@ export interface SavedConnection {
   sentinel?: SentinelSettings;
   lastUsedAt?: number;
 }
+
+// ─── Export ────────────────────────────────────────────────────────────────
+
+export type ExportFormat = 'csv' | 'xlsx';
+
+export interface ExportResult {
+  path: string;
+  file_name: string;
+  /** Data rows written (header not counted). */
+  rows: number;
+  /** Excel: data sheets used (1,048,575 rows each). */
+  sheets: number;
+  /** Excel: cells cut to 32,767 characters (CSV never cuts). */
+  truncated_cells: number;
+  columns: string[];
+}
+
+/** `key-export` event payload. */
+export interface ExportProgress {
+  key: string;
+  rows: number;
+  total: number;
+}

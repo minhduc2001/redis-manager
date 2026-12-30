@@ -23,6 +23,12 @@
     <div class="toast {t.kind}" on:click={() => dismissToast(t.id)} title="Click to dismiss">
       <span class="ico"><Icons name={icon[t.kind]} size={14} /></span>
       <span class="msg selectable">{t.message}</span>
+      {#if t.action}
+        <button
+          class="act"
+          on:click|stopPropagation={() => { t.action?.run(); dismissToast(t.id); }}
+        >{t.action.label}</button>
+      {/if}
     </div>
   {/each}
 </div>
@@ -63,4 +69,18 @@
   .toast.info .ico { color: var(--accent); }
   .ico { display: inline-flex; padding-top: 1px; }
   .msg { line-height: 1.45; word-break: break-word; }
+  .act {
+    flex-shrink: 0;
+    margin: -2px -4px -2px 4px;
+    padding: 2px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .act:hover { background: var(--bg-hover); }
 </style>

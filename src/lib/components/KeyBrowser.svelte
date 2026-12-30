@@ -37,6 +37,7 @@
   import CreateKeyModal from './CreateKeyModal.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
+  import { exportKey, canExport } from '$lib/stores/export';
   import Icons from './Icons.svelte';
 
   const ROW_H = 26;
@@ -299,6 +300,13 @@
               hint: 'Space',
               action: () => toggleCheck(row.key.name),
             },
+            ...(canExport(row.key.key_type)
+              ? [
+                  { separator: true },
+                  { label: 'Export to Excel…', icon: 'download', action: () => exportKey(row.key.name, 'xlsx') },
+                  { label: 'Export to CSV…', icon: 'download', action: () => exportKey(row.key.name, 'csv') },
+                ]
+              : []),
             { separator: true },
             {
               label: $selectedKeys.size > 1 && $selectedKeys.has(row.key.name) ? `Delete ${$selectedKeys.size} checked…` : 'Delete…',

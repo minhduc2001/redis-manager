@@ -264,17 +264,17 @@ const WRITE_COMMANDS: [&str; 23] = [
 ];
 
 /// Commands that only read from Redis.
-const READ_COMMANDS: [&str; 14] = [
+const READ_COMMANDS: [&str; 15] = [
     "get_connections", "get_server_info", "scan_keys", "search_keys", "get_key_detail", "bullmq_discover",
     "bullmq_queue_counts", "bullmq_list_jobs", "bullmq_get_job", "get_stream_entries", "start_memory_analysis",
-    "cancel_memory_analysis", "get_memory_analysis_result", "get_keyspace",
+    "cancel_memory_analysis", "get_memory_analysis_result", "get_keyspace", "export_key",
 ];
 
 /// Commands that manage the app's own connections / keychain, never Redis data.
-const LOCAL_COMMANDS: [&str; 14] = [
+const LOCAL_COMMANDS: [&str; 16] = [
     "connect_redis", "disconnect_redis", "set_active_connection", "rename_connection", "set_read_only",
     "test_connection", "select_db", "ssh_forget_host_key", "secret_store", "secret_delete", "secret_copy",
-    "secret_exists", "secret_bind_legacy", "secret_rebind",
+    "secret_exists", "secret_bind_legacy", "secret_rebind", "cancel_export", "reveal_last_export",
 ];
 
 /// Every command of the handler is classified above: a new command fails this
@@ -1135,4 +1135,148 @@ fn keychain_survives_concurrent_commands() {
         }
     }
     assert!(errors.is_empty(), "{} keychain errors under concurrency, e.g. {:?}", errors.len(), &errors[..errors.len().min(4)]);
+}
+
+// ─── Export ─────────────────────────────────────────────────────────────────
+
+/// CSV rows (RFC 4180, quoted fields may hold line breaks), BOM stripped.
+fn parse_csv(path: &std::path::Path) -> Vec<Vec<String>> {
+    let body = std::fs::read(path).unwrap();
+    assert!(body.starts_with(b"\xEF\xBB\xBF"), "CSV starts with a UTF-8 BOM");
+    let s = String::from_utf8(body[3..].to_vec()).unwrap();
+    let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
+    let (mut quoted, mut chars) = (false, s.chars().peekable());
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '"') if chars.peek() == Some(&'"') => { chars.next(); field.push('"'); }
+            (true, '"') => quoted = false,
+            (true, c) => field.push(c),
+            (false, '"') => quoted = true,
+            (false, ',') => row.push(std::mem::take(&mut field)),
+            (false, '\r') if chars.peek() == Some(&'\n') => {
+                chars.next();
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            (false, c) => field.push(c),
+        }
+    }
+    assert!(row.is_empty() && field.is_empty(), "CSV ends with CRLF");
+    rows
+}
+
+/// Each key type, sized past one read chunk (1000), exported through the
+/// handler as the webview does; the save dialog is replaced by a fixed path.
+#[test]
+fn export_writes_every_type() {
+    let Some(url) = qa_url() else { return };
+    let _l = qa_lock();
+    let dir = std::env::temp_dir().join(format!("rm-qa-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Default::default();
+    let pick = target.clone();
+    let ui = ui_with(move |b| {
+        b.manage(redis_manager_lib::SavePathPicker::new(move |_req| pick.lock().unwrap().clone()))
+    });
+    let mut con = block_on(direct(&url, 0));
+    block_on(async {
+        redis::cmd("FLUSHALL").query_async::<()>(&mut con).await.unwrap();
+        let lua = |script: &str| redis::cmd("EVAL").arg(script).arg(0).clone();
+        run_cmds(&con, &[
+            lua("for i=0,2499 do redis.call('RPUSH','qa:list','item-'..i) end"),
+            lua("for i=0,2499 do redis.call('HSET','qa:hash','f'..i,'v'..i) end"),
+            lua("for i=0,1499 do redis.call('SADD','qa:set','m'..i) end"),
+            lua("for i=0,1199 do redis.call('ZADD','qa:zset',i,'z'..i) end"),
+            cmd(&["ZADD", "qa:zset", "+inf", "top"]),
+            lua("for i=1,2100 do if i % 2 == 0 then redis.call('XADD','qa:stream',i..'-0','a',i,'b','x') else redis.call('XADD','qa:stream',i..'-0','a',i,'c','y') end end"),
+            cmd(&["SET", "qa:str", "Tiếng Việt, \"quoted\"\nline 2"]),
+            cmd(&["SET", "qa:json", r#"[{"id":1,"name":"An"},{"id":2,"name":"Bình","vip":true}]"#]),
+            cmd(&["SET", "qa:long", &"x".repeat(40_000)]),
+        ]).await;
+    });
+    let before = block_on(snapshot(&mut con));
+    // Export is a read: allowed on a read-only connection.
+    ui.connect("qa", &url, json!({ "readOnly": true }));
+
+    let export = |key: &str, format: &str| -> (Value, std::path::PathBuf) {
+        let path = dir.join(format!("{}.{}", key.replace(':', "_"), format));
+        *target.lock().unwrap() = Some(path.clone());
+        let r = ui.ok("export_key", json!({ "key": key, "format": format }));
+        assert!(path.exists(), "{} written", path.display());
+        assert!(!dir.join(format!("{}.{}.part", key.replace(':', "_"), format)).exists(), "no .part left behind");
+        (r, path)
+    };
+
+    let (r, p) = export("qa:list", "csv");
+    let rows = parse_csv(&p);
+    assert_eq!(r["rows"], 2500);
+    assert_eq!(rows[0], ["index", "value"]);
+    assert_eq!(rows[1], ["0", "item-0"]);
+    assert_eq!(rows[2500], ["2499", "item-2499"]);
+
+    let (r, p) = export("qa:hash", "csv");
+    let rows = parse_csv(&p);
+    assert_eq!((r["rows"].as_u64(), rows.len()), (Some(2500), 2501));
+    assert_eq!(rows[0], ["field", "value"]);
+    let fields: HashSet<&String> = rows[1..].iter().map(|r| &r[0]).collect();
+    assert_eq!(fields.len(), 2500, "every field once");
+    assert!(rows[1..].iter().all(|r| r[1] == format!("v{}", &r[0][1..])));
+
+    let (r, p) = export("qa:set", "csv");
+    assert_eq!(r["rows"], 1500);
+    let rows = parse_csv(&p);
+    assert_eq!(rows[0], ["member"]);
+    assert_eq!(rows[1..].iter().map(|r| &r[0]).collect::<HashSet<_>>().len(), 1500);
+
+    let (r, p) = export("qa:zset", "csv");
+    let rows = parse_csv(&p);
+    assert_eq!(r["rows"], 1201);
+    assert_eq!(rows[0], ["rank", "member", "score"]);
+    assert_eq!(rows[1], ["0", "z0", "0"]);
+    assert_eq!(rows[1201], ["1200", "top", "inf"]);
+
+    let (r, p) = export("qa:stream", "csv");
+    let rows = parse_csv(&p);
+    assert_eq!(r["rows"], 2100);
+    assert_eq!(rows[0], ["id", "time (UTC)", "a", "c", "b"]);
+    assert_eq!(rows[1], ["1-0", "1970-01-01T00:00:00.001Z", "1", "y", ""]);
+    assert_eq!(rows[2100], ["2100-0", "1970-01-01T00:00:02.100Z", "2100", "", "x"]);
+
+    let (_, p) = export("qa:str", "csv");
+    assert_eq!(parse_csv(&p), vec![vec!["value".to_string()], vec!["Tiếng Việt, \"quoted\"\nline 2".to_string()]]);
+
+    let (r, p) = export("qa:json", "csv");
+    assert_eq!(r["columns"], json!(["id", "name", "vip"]));
+    assert_eq!(parse_csv(&p)[2], ["2", "Bình", "true"]);
+
+    // Excel: same layouts; cells past 32,767 characters are cut and counted.
+    for key in ["qa:list", "qa:hash", "qa:set", "qa:zset", "qa:stream", "qa:str", "qa:json"] {
+        let (r, p) = export(key, "xlsx");
+        assert_eq!((r["sheets"].as_u64(), r["truncated_cells"].as_u64()), (Some(1), Some(0)), "{}", key);
+        assert!(std::fs::read(&p).unwrap().starts_with(b"PK"));
+    }
+    let (r, _) = export("qa:long", "xlsx");
+    assert_eq!(r["truncated_cells"], 1);
+    let (r, p) = export("qa:long", "csv");
+    assert_eq!((r["truncated_cells"].as_u64(), parse_csv(&p)[1][0].len()), (Some(0), 40_000));
+
+    // Closing the dialog writes nothing; a missing key fails cleanly.
+    *target.lock().unwrap() = None;
+    assert!(ui.ok("export_key", json!({ "key": "qa:list", "format": "csv" })).is_null());
+    *target.lock().unwrap() = Some(dir.join("x.csv"));
+    assert!(ui.call("export_key", json!({ "key": "qa:nope", "format": "csv" })).unwrap_err().contains("does not exist"));
+    assert!(!dir.join("x.csv").exists() && !dir.join("x.csv.part").exists());
+
+    // The webview cannot choose the path.
+    *target.lock().unwrap() = Some(dir.join("chosen.csv"));
+    ui.ok("export_key", json!({ "key": "qa:str", "format": "csv", "path": "C:/Windows/evil.csv" }));
+    assert!(dir.join("chosen.csv").exists());
+
+    assert_eq!(block_on(snapshot(&mut con)), before, "export modified data");
+    if env("RM_IT_KEEP_EXPORTS").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("exports kept in {}", dir.display());
+    }
+    block_on(redis::cmd("FLUSHALL").query_async::<()>(&mut con)).unwrap();
 }
