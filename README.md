@@ -73,6 +73,7 @@ xattr -cr "/Applications/Redis Manager.app"
 - **JSON viewer** with syntax highlighting, format / minify, search with match count.
 - Live TTL countdown, set or remove expiry, rename with overwrite protection (`RENAMENX`).
 - Big values are loaded partially so the app stays responsive; binary data is shown safely escaped.
+- **Export to Excel (.xlsx) or CSV**: the whole key, laid out by type (hash → field / value, zset → rank / member / score, stream → one column per field, JSON arrays → real tables). Read in small batches, cancellable, Excel-safe (text stays text, no formula injection).
 
 ### Tools
 - **Memory analyzer**: scan the whole keyspace (cluster included) and see memory by key prefix, the biggest keys and keys without TTL. IDs in key names are grouped automatically (`user:*:cart`). Around 230,000 keys/s on a single node and 500,000 keys/s on a 3-node cluster in our tests, plus a gentle mode for busy production servers.
@@ -164,4 +165,4 @@ Issues and pull requests are welcome. Please run `npm run check` and `cargo test
 
 MIT © Ngô Minh Đức
 
-<sub>Keywords: Redis GUI, Redis desktop client, Redis manager, Redis viewer, Redis browser, Redis cluster GUI, Redis Sentinel client, Redis SSH tunnel, Redis TLS client, RedisInsight alternative, Another Redis Desktop Manager alternative, Redis memory analyzer, big keys, BullMQ dashboard, BullMQ UI, Valkey GUI, Tauri app, Rust desktop app.</sub>
+<sub>Keywords: Redis GUI, Redis desktop client, Redis manager, Redis viewer, Redis browser, Redis cluster GUI, Redis Sentinel client, Redis SSH tunnel, Redis TLS client, RedisInsight alternative, Another Redis Desktop Manager alternative, Redis memory analyzer, big keys, export Redis to Excel, Redis to CSV, BullMQ dashboard, BullMQ UI, Valkey GUI, Tauri app, Rust desktop app.</sub>

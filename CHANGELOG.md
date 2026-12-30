@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.0
+
+### Tính năng mới
+- **Xuất key ra Excel (.xlsx) và CSV**: nút Export ở panel Value hoặc chuột phải vào key. Xuất toàn bộ key (không chỉ phần đang hiển thị), đọc từng lô nhỏ để không làm nghẽn server, có thể huỷ giữa chừng.
+  - Cột theo kiểu dữ liệu: list `index, value` · hash `field, value` · set `member` · zset `rank, member, score` · stream `id, time (UTC)` + mỗi field một cột · string JSON tự thành bảng.
+  - Excel: tiêu đề cố định + bộ lọc, sheet `Info` (key, kiểu, TTL, thời điểm xuất), text luôn giữ nguyên (không mất số 0 đầu, không chạy công thức), tự sang sheet mới khi quá 1.048.575 dòng.
+  - CSV có BOM UTF-8 để Excel mở tiếng Việt đúng.
+  - Vị trí lưu chọn bằng hộp thoại của hệ điều hành; có nút "Show in folder" sau khi xuất.
+
 ## v0.3.0
 
 ### Tính năng mới
