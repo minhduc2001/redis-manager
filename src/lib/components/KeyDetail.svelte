@@ -493,7 +493,8 @@
             <button class="icon-btn tiny" on:click={() => (filter = '')}><Icons name="close" size={10} /></button>
           {/if}
         </div>
-        <span class="spacer"></span>
+        <!-- Wraps to its own line when the panel is narrow (nothing gets clipped). -->
+        <div class="tools">
         {#if d.value.type === 'String'}
           {#if isJson}
             <div class="seg">
@@ -528,6 +529,7 @@
             <Icons name="download" size={12} /> Export
           </button>
         {/if}
+        </div>
       </div>
     {/if}
 
@@ -815,6 +817,7 @@
 
   .toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     padding: 6px 14px;
@@ -822,13 +825,23 @@
     flex-shrink: 0;
   }
   .spacer { flex: 1; }
+  .tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-left: auto;
+  }
   .exporting { font-variant-numeric: tabular-nums; }
   .filter {
     display: flex;
     align-items: center;
     gap: 6px;
     height: 26px;
-    width: min(320px, 50%);
+    flex: 1 1 160px;
+    min-width: 140px;
+    max-width: 320px;
     padding: 0 4px 0 8px;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
